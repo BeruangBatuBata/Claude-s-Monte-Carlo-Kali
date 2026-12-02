@@ -43,18 +43,54 @@ def bars(df, x, y, color="#6C8CFF", horizontal=True, h=320):
 # ---------- Sidebar: sumber data + filter global ----------
 with st.sidebar:
     st.title("🎮 MLBB Analytics")
-    modes = (["Liquipedia"] if ALL_TOURNAMENTS else []) + ["Upload file", "Data demo"]
+    try:
+        has_key = "LIQUIPEDIA_API_KEY" in st.secrets
+    except Exception:
+        has_key = False
+    modes = (["Liquipedia"] if (ALL_TOURNAMENTS or has_key) else []) + ["Upload file", "Data demo"]
     src = st.segmented_control("Sumber data", modes, default=modes[0]) or modes[0]
     raw = _demo()
     try:
         if src == "Liquipedia":
-            keys = loader.tournament_picker(ALL_TOURNAMENTS)
-            if st.button("Muat / segarkan data", type="primary", disabled=not keys):
-                loader.clear_live_cache()
-                with st.spinner("Mengambil data…"):
-                    st.session_state["raw"] = loader.load_many(keys, ALL_TOURNAMENTS)
+            with st.expander("Daftar turnamen"):
+                since = st.number_input("Sejak tahun", 2018, 2035, 2024, key="since")
+                tier = st.slider("Tier maksimum", 1, 5, 3, key="tier")
+                b1, b2 = st.columns(2)
+                if b1.button("Perbarui daftar", width="stretch"):
+                    loader.clear_registry_cache()
+                diag = b2.button("Tes API", width="stretch", help="Tampilkan contoh respons endpoint turnamen")
+            REG, reg_err = loader.get_registry(ALL_TOURNAMENTS, int(since), int(tier))
+            if reg_err:
+                st.warning(f"Daftar otomatis gagal, memakai daftar manual saja: {reg_err}")
+            if diag:
+                st.json(loader.diagnose(int(since), int(tier)))
+            if "init" not in st.session_state:  # pulihkan pilihan dari URL (?t=Nama&t=Nama2) dan muat otomatis
+                st.session_state["init"] = True
+                qs = [k for k in st.query_params.get_all("t") if k in REG]
+                if qs:
+                    st.session_state["picked"] = qs
+                    st.session_state["auto_load"] = True
+            keys = loader.tournament_picker(REG)
+            go = st.button("Muat / segarkan data", type="primary", disabled=not keys)
+            if go or st.session_state.pop("auto_load", False):
+                if go:
+                    loader.clear_live_cache()
+                bar = st.progress(0.0, text="Memulai…")
+                st.session_state["raw"] = loader.load_many(
+                    keys, REG, lambda i, n, name: bar.progress(i / n, text=f"{name} ({i + 1}/{n})" if name else "Selesai"))
+                bar.empty()
+                st.query_params["t"] = keys
             if "raw" in st.session_state:
                 raw = st.session_state["raw"]
+                ts, last = st.session_state.get("loaded_at"), raw.date.max()
+                if ts is not None:
+                    mins = int((pd.Timestamp.now("UTC") - ts).total_seconds() // 60)
+                    st.caption(f"Data diambil {mins} menit lalu"
+                               + ("" if pd.isna(last) else f" · match terakhir {last:%d %b %Y}"))
+                    if mins > 60 and any(REG.get(k, {}).get("live") for k in st.session_state.get("picked", [])):
+                        st.caption("⚠️ Ada turnamen live; klik Muat untuk memperbarui.")
+                with st.expander("Rincian data"):
+                    st.dataframe(st.session_state.get("load_info"), hide_index=True, width="stretch")
             else:
                 st.caption("Pilih turnamen lalu klik Muat. Sementara memakai data demo.")
         elif src == "Upload file":
@@ -84,8 +120,29 @@ if df.empty:
 
 
 # ---------- Halaman ----------
+GUIDE = """
+**1. Muat data.** Di sidebar pilih sumber *Liquipedia*, tentukan turnamen lewat filter Region/Split/League, lalu klik *Muat / segarkan data*. Atau unggah file JSON/CSV. Filter turnamen dan stage berlaku di semua halaman.
+
+**2. Halaman analisis.** *Statistik Hero* (pick, ban, presence, win rate, filter tim, unduh CSV) · *Detail Hero* (per tim dan vs hero lawan) · *Head-to-Head* (tim vs tim dan hero vs hero) · *Synergy & Counter* (duo terbaik/terburuk, counter, tren naik/turun).
+
+**3. Peluang Playoff.** Pilih turnamen dan stage, atur format (satu tabel/grup) dan bracket, lalu jalankan simulasi. Geser *Titik waktu simulasi* ke belakang untuk melihat peluang di tengah musim, dan ubah hasil seri lewat *Atur skenario* untuk menguji skenario berbeda.
+
+**4. Drafting Assistant.** Isi pick per peran dan ban kedua sisi. Dua peluang menang ditampilkan (dengan dan tanpa riwayat tim), plus peluang skor seri dan saran pick/ban. Model dilatih otomatis dari data yang sedang dipilih, jadi Panel Admin tidak diperlukan lagi.
+"""
+
+
 def overview():
-    st.title("Meta Snapshot")
+    c1, c2 = st.columns([1, 5], vertical_alignment="center")
+    if os.path.exists("beruangbatubata.png"):
+        c1.image("beruangbatubata.png", width=100)
+    c2.title("MLBB Pro-Scene Analytics Dashboard")
+    c2.markdown("> *Every draft holds a lesson, and every stat is a piece of a puzzle.*")
+    with st.expander("ℹ️ Panduan singkat dan tentang dashboard ini"):
+        st.markdown(GUIDE)
+        st.markdown("My name is **Beruang Batu Bata**, and as a passionate fan, I've always believed there's a deeper story "
+                    "hidden within the numbers of every pro match. I created this platform to be a place where we could all "
+                    "become data storytellers. Let's explore the real meta together.")
+    st.subheader("Meta Snapshot")
     st.caption(f"{len(df):,} pertandingan · {df.date.min():%d %b %Y} – {df.date.max():%d %b %Y}")
     s = core.hero_stats(df)
     ok = s[s.Picks >= 10]
@@ -447,9 +504,20 @@ def playoff():
             color=alt.condition(alt.datum["Peluang %"] > 55, alt.value("#0E1117"), alt.value("#E6E9F0")))
         st.altair_chart((rect + text).properties(height=max(200, 32 * len(order))), width="stretch")
         st.caption("Angka = peluang (%) tim itu finis di peringkat tersebut. Kosong = di bawah 1%.")
-    st.download_button("⬇️ Unduh config (taruh di configs/)", json.dumps(
-        {"format": fmt, "groups": {g: ts for g, ts in groups.items()} if fmt == "groups" else {}, "brackets": brackets},
-        indent=2, ensure_ascii=False), f"{tour.replace(' ', '_')}.json", "application/json")
+    cfg_json = json.dumps({"format": fmt, "groups": {g: ts for g, ts in groups.items()} if fmt == "groups" else {},
+                           "brackets": brackets}, indent=2, ensure_ascii=False)
+    fname = f"{tour.replace(' ', '_')}.json"
+    d1, d2 = st.columns(2)
+    d1.download_button("⬇️ Unduh config", cfg_json, fname, "application/json", width="stretch")
+    if d2.button("💾 Simpan ke configs/ di server", width="stretch"):
+        try:
+            os.makedirs("configs", exist_ok=True)
+            with open(os.path.join("configs", fname), "w", encoding="utf-8") as f:
+                f.write(cfg_json)
+            st.success("Tersimpan. Di Streamlit Cloud file ini hilang saat aplikasi restart; unduh lalu commit ke "
+                       "repositori (folder configs/) agar permanen.")
+        except OSError as e:
+            st.warning(f"Gagal menyimpan: {e}")
 
 
 pg = st.navigation({
@@ -462,3 +530,8 @@ pg = st.navigation({
     "AI": [st.Page(draft, title="Drafting Assistant", icon="🎯")],
 })
 pg.run()
+st.divider()
+if os.path.exists("Liquipedia_logo.png"):
+    st.image("Liquipedia_logo.png", width=150)
+st.caption("Data dari [Liquipedia](https://liquipedia.net/mobilelegends), berlisensi "
+           "[CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).")

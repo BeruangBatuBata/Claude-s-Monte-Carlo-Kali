@@ -1,27 +1,33 @@
-"""Pengambilan data Liquipedia: pagination, timeout, cache disk untuk turnamen selesai."""
+"""Pengambilan data Liquipedia: penemuan turnamen otomatis, pagination, cache, progres."""
 import json, os, requests, pandas as pd, streamlit as st
 import core
 
-URL, PAGE, DATA_DIR = "https://api.liquipedia.net/api/v3/match", 500, "data"
+BASE, PAGE, DATA_DIR, WIKI = "https://api.liquipedia.net/api/v3", 500, "data", "mobilelegends"
 
 
-def _fetch(path):
+def _headers():
     try:
         key = st.secrets["LIQUIPEDIA_API_KEY"]
     except Exception:
-        raise RuntimeError("LIQUIPEDIA_API_KEY belum diisi di .streamlit/secrets.toml")
-    headers = {"Authorization": f"Apikey {key}", "User-Agent": "HeroStatsCollector/1.0"}
+        raise RuntimeError("LIQUIPEDIA_API_KEY belum diisi di Secrets")
+    return {"Authorization": f"Apikey {key}", "User-Agent": "HeroStatsCollector/1.0"}
+
+
+def _get(endpoint, params):
     out, offset = [], 0
     while True:  # limit 500 per request → ambil halaman berikutnya sampai habis
-        r = requests.get(URL, headers=headers, timeout=30, params={
-            "wiki": "mobilelegends", "limit": PAGE, "offset": offset,
-            "conditions": f"[[parent::{path}]]"})
+        r = requests.get(f"{BASE}/{endpoint}", headers=_headers(), timeout=30,
+                         params={"wiki": WIKI, "limit": PAGE, "offset": offset, **params})
         r.raise_for_status()
         batch = r.json().get("result", [])
         out += batch
         if len(batch) < PAGE:
             return out
         offset += PAGE
+
+
+def _fetch(path):
+    return _get("match", {"conditions": f"[[parent::{path}]]"})
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -33,14 +39,90 @@ def clear_live_cache():
     _live.clear()
 
 
+# ---------- penemuan turnamen otomatis ----------
+def _cond(since_year, max_tier):
+    return f"[[startdate::>{since_year}-01-01]] AND [[liquipediatier::<{max_tier + 1}]]"
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _tournaments(since_year, max_tier):
+    return _get("tournament", {"conditions": _cond(since_year, max_tier), "order": "startdate desc"})
+
+
+def clear_registry_cache():
+    _tournaments.clear()
+
+
+def diagnose(since_year, max_tier):
+    """Contoh respons endpoint turnamen (3 baris) untuk memeriksa nama field. Kunci API tidak ikut ditampilkan."""
+    params = {"wiki": WIKI, "limit": 3, "conditions": _cond(since_year, max_tier), "order": "startdate desc"}
+    try:
+        r = requests.get(f"{BASE}/tournament", headers=_headers(), timeout=30, params=params)
+        try:
+            body = r.json()
+        except ValueError:
+            body = r.text[:500]
+        return {"status": r.status_code, "params": params, "response": body}
+    except Exception as e:
+        return {"error": str(e), "params": params}
+
+
+def _entry(r):
+    """Ubah satu catatan turnamen API ke format registry. Region/league/split diturunkan dari aturan sederhana."""
+    p = (r.get("pagename") or "").replace(" ", "_")
+    parts = [x for x in p.split("/") if x]
+    sd, ed = str(r.get("startdate") or "")[:10], str(r.get("enddate") or "")[:10]
+    d, e = pd.to_datetime(sd, errors="coerce"), pd.to_datetime(ed, errors="coerce")
+    today = pd.Timestamp.now("UTC").tz_localize(None).normalize()
+    final = str(r.get("status") or "").lower() == "finished" or (pd.notna(e) and e < today - pd.Timedelta(days=3))
+    nm = lambda s: s.replace("_", " ")
+    if len(parts) >= 3 and not parts[1].isdigit():
+        league, region = nm(f"{parts[0]} {parts[1]}"), nm(parts[1])
+    elif len(parts) == 2:
+        league, region = nm(parts[0]), "International"
+    else:
+        league, region = nm(parts[0]) if parts else "Uncategorized", "Lainnya"
+    year = int(d.year) if pd.notna(d) else None
+    return {"path": p, "name": r.get("name") or r.get("tickername") or nm(p), "region": region, "league": league,
+            "year": year, "split": f"{year} Split {1 if d.month <= 6 else 2}" if year else "Uncategorized",
+            "live": not final, "final": final, "start": sd, "end": ed, "auto": True}
+
+
+def get_registry(manual, since_year=2024, max_tier=3):
+    """Daftar turnamen = hasil penemuan API + daftar manual. Label/region manual menang; status SELESAI dari API
+    menang atas flag live manual yang usang. Bila API gagal, hanya daftar manual dipakai. Return (registry, error)."""
+    n = lambda p: p.replace(" ", "_").lower()
+    auto, err = {}, None
+    try:
+        for r in _tournaments(since_year, max_tier):
+            e = _entry(r)
+            if e["path"]:
+                auto[n(e["path"])] = e
+    except Exception as ex:
+        err = str(ex)
+    reg = {}
+    for name, m in manual.items():
+        e = dict(auto.pop(n(m["path"]), {"auto": False, "final": not m.get("live", False)}))
+        e.update({k: v for k, v in m.items() if k in ("path", "region", "league", "split", "year")})
+        e["live"] = bool(m.get("live", True)) and not e.get("final", False)
+        e["final"] = not e["live"]
+        reg[name] = e
+    for _, e in auto.items():
+        reg[e["name"] if e["name"] not in reg else f'{e["name"]} ({e["path"]})'] = e
+    key = lambda kv: kv[1].get("start") or str(kv[1].get("year") or "")
+    return dict(sorted(reg.items(), key=key, reverse=True)), err
+
+
+# ---------- pemuatan data ----------
 def load_one(key, info):
-    if info.get("live", False):
-        return _live(info["path"])
+    """Return (data, sumber). Turnamen selesai disimpan ke disk permanen; yang masih berjalan diambil dari API."""
+    if not info.get("final", not info.get("live", False)):
+        return _live(info["path"]), "API"
     f = os.path.join(DATA_DIR, f"{key.replace(' ', '_').replace('/', '_')}.json")  # nama sama dengan versi lama
     if os.path.exists(f):
         try:
             with open(f, encoding="utf-8") as fh:
-                return json.load(fh)
+                return json.load(fh), "disk"
         except (json.JSONDecodeError, OSError):
             pass
     data = _fetch(info["path"])
@@ -50,21 +132,31 @@ def load_one(key, info):
             json.dump(data, fh)
     except OSError:
         pass
-    return data
+    return data, "API → disk"
 
 
-def load_many(keys, registry):
-    frames, allm = [], []
-    for k in keys:
+def load_many(keys, registry, progress=None):
+    frames, allm, rows = [], [], []
+    for i, k in enumerate(keys):
+        if progress:
+            progress(i, len(keys), k)
         try:
-            ms = load_one(k, registry[k])
+            ms, src = load_one(k, registry[k])
             for m in ms:
                 m["tournament"] = k
+            fr = core.from_liquipedia(ms)
             allm += ms
-            frames.append(core.from_liquipedia(ms))
+            frames.append(fr)
+            last = fr.date.max() if len(fr) else pd.NaT
+            rows.append({"Turnamen": k, "Sumber": src, "Seri": len(ms), "Game": len(fr),
+                         "Match terakhir": "-" if pd.isna(last) else f"{last:%Y-%m-%d}"})
         except Exception as e:
             st.error(f"{k}: {e}")
+    if progress:
+        progress(len(keys), len(keys), "")
     st.session_state["matches"] = allm  # data per seri, dipakai simulator playoff
+    st.session_state["load_info"] = pd.DataFrame(rows)
+    st.session_state["loaded_at"] = pd.Timestamp.now("UTC")
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if df.empty:
         raise RuntimeError("Tidak ada game selesai yang berhasil dimuat.")
@@ -80,7 +172,7 @@ def _clear():
 
 
 def tournament_picker(registry):
-    """Pengganti 3 tab × checkbox (banyak widget + sinkronisasi manual): 3 filter + 1 daftar pilihan."""
+    """3 filter + 1 daftar pilihan (state tunggal, tanpa sinkronisasi manual)."""
     g = lambda v, k: v.get(k) or "Uncategorized"
     regions = sorted({g(v, "region") for v in registry.values()}, key=lambda r: (r != "International", r))
     splits = sorted({g(v, "split") for v in registry.values()}, reverse=True)
