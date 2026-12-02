@@ -427,14 +427,18 @@ def playoff():
         bc = [c for c in res if c.endswith("(%)")]
         long = res.melt(id_vars=["Team"], value_vars=bc, var_name="Bracket", value_name="Peluang %")
         long["Bracket"] = long.Bracket.str.replace(" (%)", "", regex=False)
+        names = [b["name"] for b in brackets]
+        base_pal = ["#4ADE80", "#6C8CFF", "#FBBF24", "#A78BFA", "#38BDF8"]
+        pal = base_pal[:len(names)] if len(names) < 2 else base_pal[:len(names) - 1] + ["#F87171"]
         st.altair_chart(alt.Chart(long).mark_bar().encode(
-            y=alt.Y("Team:N", sort=order, title=None), x=alt.X("Peluang %:Q", title=None, scale=alt.Scale(domain=[0, 100])),
-            color=alt.Color("Bracket:N", sort=[b["name"] for b in brackets], legend=alt.Legend(orient="bottom", title=None)),
-            tooltip=["Team", "Bracket", alt.Tooltip("Peluang %:Q", format=".1f")]).properties(height=max(200, 30 * len(order))),
+            y=alt.Y("Team:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelLimit=260)), x=alt.X("Peluang %:Q", title=None, scale=alt.Scale(domain=[0, 100])),
+            color=alt.Color("Bracket:N", sort=names, scale=alt.Scale(domain=names, range=pal),
+                            legend=alt.Legend(orient="bottom", title=None)),
+            tooltip=["Team", "Bracket", alt.Tooltip("Peluang %:Q", format=".1f")]).properties(height=max(240, 34 * len(order))),
             width="stretch")
     with t2:
         base = alt.Chart(heat).encode(x=alt.X("Rank:O", title="Peringkat", axis=alt.Axis(labelAngle=0)),
-                                      y=alt.Y("Team:N", sort=order, title=None))
+                                      y=alt.Y("Team:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelLimit=260)))
         rect = base.mark_rect(cornerRadius=3, stroke="#0E1117", strokeWidth=2).encode(
             color=alt.Color("Peluang %:Q", scale=alt.Scale(type="sqrt", domain=[0, 100], range=["#1E2638", "#6C8CFF"]), legend=None),
             tooltip=["Team", "Rank", alt.Tooltip("Peluang %:Q", format=".1f")])
