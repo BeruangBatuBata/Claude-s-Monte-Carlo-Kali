@@ -327,20 +327,30 @@ def playoff():
         info[s] = p
     sel = c2.multiselect("Stage", sorted(info), default=[s for s, p in info.items() if p < 40] or list(info))
     ms = [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in sel]
-    dates = sorted({str(m.get("date"))[:10] for m in ms if m.get("date")})
+    MON = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+    dfmt = lambda d: f"{d.day} {MON[d.month - 1]}"
+
+    def wstart(s):  # Senin pada minggu tanggal tsb (tanggal dari Liquipedia, UTC)
+        d = pd.to_datetime(str(s or "")[:10], errors="coerce")
+        return None if pd.isna(d) else d - pd.Timedelta(days=d.weekday())
+    weeks = sorted({w for w in (wstart(m.get("date")) for m in ms) if w is not None})
+    wnum = {w: i + 1 for i, w in enumerate(weeks)}
+    wlabel = lambda w: f"Minggu {wnum[w]} ({dfmt(w)} – {dfmt(w + pd.Timedelta(days=6))})"
     cut, pick = None, None
-    if len(dates) > 1:
-        pick = st.select_slider("Titik waktu simulasi", ["Awal musim"] + dates, value=dates[-1],
-                                help="Geser ke belakang untuk melihat peluang di tengah musim. Seri setelah titik ini "
-                                     "dianggap belum dimainkan, sehingga hasilnya bisa Anda ubah di bagian skenario.")
-        if pick != dates[-1]:
-            cut = pd.Timestamp("1970-01-01") if pick == "Awal musim" else pd.Timestamp(pick) + pd.Timedelta(hours=23, minutes=59)
+    if len(weeks) > 1:
+        opts = ["Awal musim"] + [f"Akhir {wlabel(w)}" for w in weeks]
+        pick = st.select_slider("Titik waktu simulasi", opts, value=opts[-1],
+                                help="Kondisi liga pada akhir minggu terpilih. Seri setelah titik ini dianggap belum "
+                                     "dimainkan, sehingga hasilnya bisa Anda ubah di bagian skenario.")
+        if pick != opts[-1]:
+            cut = (pd.Timestamp("1970-01-01") if pick == "Awal musim"
+                   else weeks[opts.index(pick) - 1] + pd.Timedelta(days=6, hours=23, minutes=59))
     teams, played, unplayed, actual, full = pm.split_matches(ms, cut)
     if len(teams) < 2:
         st.warning("Tidak ada pertandingan untuk pilihan ini.")
         return
     if actual:
-        st.caption(f"{len(actual)} seri yang sebenarnya sudah dimainkan setelah {pick} diperlakukan belum dimainkan.")
+        st.caption(f"Titik waktu: {pick}. {len(actual)} seri yang sebenarnya sudah dimainkan setelahnya diperlakukan belum dimainkan.")
     elif not unplayed:
         st.info("Semua seri pada pilihan ini sudah selesai, jadi hasilnya pasti. Geser **Titik waktu simulasi** ke belakang "
                 "untuk melihat peluang di tengah musim atau mengubah hasil sebuah seri.")
@@ -365,19 +375,31 @@ def playoff():
                 for r in be.to_dict("records") if pd.notna(r.get("start")) and pd.notna(r.get("name"))]
     fkey = lambda a, b, dt: f"fo_{tour}_{a}_{b}_{dt}_{int((a, b, dt) in actual)}"
     forced = {}
-    with st.expander(f"Atur skenario ({len(unplayed)} seri belum dimainkan)"):
-        if actual:
-            def _use_actual():
-                for a, b, dt, bo in unplayed:
-                    if (a, b, dt) in actual:
-                        st.session_state[fkey(a, b, dt)] = pm.actual_label(a, b, actual[(a, b, dt)])
-            st.button("Pakai hasil nyata untuk semua seri ini", on_click=_use_actual,
-                      help="Lalu ubah hanya seri yang ingin Anda uji hasil berbeda.")
-        for a, b, dt, bo in unplayed:
-            lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
-            pk = st.selectbox(f"{dt[:10]} · {a} vs {b} · BO{bo}", [x for x, _ in lab], key=fkey(a, b, dt))
-            if dict(lab)[pk] != "random":
-                forced[(a, b, dt)] = dict(lab)[pk]
+
+    def _use_actual(rows):
+        for a, b, dt, bo in rows:
+            if (a, b, dt) in actual:
+                st.session_state[fkey(a, b, dt)] = pm.actual_label(a, b, actual[(a, b, dt)])
+    byweek = {}
+    for u in unplayed:
+        byweek.setdefault(wstart(u[2]), []).append(u)
+    st.subheader(f"Atur skenario ({len(unplayed)} seri belum dimainkan)")
+    if actual:
+        st.button("Pakai hasil nyata untuk semua seri ini", on_click=_use_actual, args=(unplayed,),
+                  help="Lalu ubah hanya seri yang ingin Anda uji hasil berbeda.")
+    for w in sorted(byweek, key=lambda x: (x is None, x)):
+        rows = byweek[w]
+        name = wlabel(w) if w in wnum else "Tanpa tanggal"
+        vals = [st.session_state.get(fkey(a, b, dt), "Acak") for a, b, dt, bo in rows]
+        chg = sum(not (v == "Acak" or v.startswith("Sesuai hasil nyata")) for v in vals)
+        with st.expander(f"{name} · {len(rows)} seri" + (f" · ✏️ {chg} diatur" if chg else "")):
+            if any((a, b, dt) in actual for a, b, dt, bo in rows):
+                st.button("Pakai hasil nyata minggu ini", key=f"ua_{tour}_{name}", on_click=_use_actual, args=(rows,))
+            for a, b, dt, bo in rows:
+                lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
+                pk = st.selectbox(f"{dt[:10]} · {a} vs {b} · BO{bo}", [x for x, _ in lab], key=fkey(a, b, dt))
+                if dict(lab)[pk] != "random":
+                    forced[(a, b, dt)] = dict(lab)[pk]
     c1, c2 = st.columns([2, 1])
     mode = {"Berdasarkan kekuatan tim": "strength", "Peluang game 50/50": "even"}[
         c1.segmented_control("Model peluang", ["Berdasarkan kekuatan tim", "Peluang game 50/50"],
