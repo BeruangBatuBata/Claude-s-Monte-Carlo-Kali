@@ -395,9 +395,13 @@ def playoff():
         with st.expander(f"{name} · {len(rows)} seri" + (f" · ✏️ {chg} diatur" if chg else "")):
             if any((a, b, dt) in actual for a, b, dt, bo in rows):
                 st.button("Pakai hasil nyata minggu ini", key=f"ua_{tour}_{name}", on_click=_use_actual, args=(rows,))
-            for a, b, dt, bo in rows:
+            cols = st.columns(3)  # kartu seri disusun 3 kolom agar tidak memanjang ke bawah
+            for i, (a, b, dt, bo) in enumerate(rows):
                 lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
-                pk = st.selectbox(f"{dt[:10]} · {a} vs {b} · BO{bo}", [x for x, _ in lab], key=fkey(a, b, dt))
+                d = pd.to_datetime(dt[:10], errors="coerce")
+                with cols[i % 3]:
+                    st.markdown(f"**{a}** vs **{b}**  \n:gray[{'' if pd.isna(d) else dfmt(d)} · BO{bo}]")
+                    pk = st.selectbox("Hasil", [x for x, _ in lab], key=fkey(a, b, dt), label_visibility="collapsed")
                 if dict(lab)[pk] != "random":
                     forced[(a, b, dt)] = dict(lab)[pk]
     c1, c2 = st.columns([2, 1])
