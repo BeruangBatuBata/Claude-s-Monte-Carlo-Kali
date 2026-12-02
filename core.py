@@ -155,13 +155,27 @@ def from_liquipedia(matches):
 
 
 @st.cache_data(show_spinner=False)
-def trending(df, min_games, up=True, team=None):
-    """7 hari terakhir DATA vs 7 hari sebelumnya (bukan datetime.now(), jadi tetap jalan untuk data lama)."""
-    end, keep = df.date.max(), ["Hero A", "Hero B", "Games", "Win %"]
-    cur = df[df.date > end - pd.Timedelta(days=7)]
-    prev = df[(df.date <= end - pd.Timedelta(days=7)) & (df.date > end - pd.Timedelta(days=14))]
-    t = pair_stats(cur, min_games, team)[keep].merge(pair_stats(prev, min_games, team)[keep],
-                                                     on=["Hero A", "Hero B"], suffixes=(" now", " before"))
+def trending(df, min_games, up=True, team=None, n_days=7, hero_level=False):
+    """Bandingkan N hari bermain terakhir dengan N hari bermain sebelumnya (hari tanpa pertandingan dilewati)."""
+    d = df.date.dt.normalize()
+    days = sorted(d.dropna().unique())
+    cd, pd_ = days[-n_days:], days[-2 * n_days:-n_days]
+    cur, prev = df[d.isin(cd)], df[d.isin(pd_)]
+    fmt = lambda ds: f"{pd.Timestamp(ds[0]):%d %b} – {pd.Timestamp(ds[-1]):%d %b %Y}" if len(ds) else "-"
+    info = (f"Terbaru: {len(cur)} game ({fmt(cd)}) · Sebelumnya: {len(prev)} game ({fmt(pd_)}). "
+            "Baris hanya muncul bila memenuhi minimal game di kedua periode.")
+    has = lambda x: team is None or bool(((x.blue == team) | (x.red == team)).any())
+    if cur.empty or prev.empty or not has(cur) or not has(prev):
+        return pd.DataFrame(), info + " Salah satu periode tidak punya game untuk pilihan ini."
+    if hero_level:
+        keep = ["Hero", "Picks", "Pick %", "Win %"]
+        a, b = hero_stats(cur, team)[keep], hero_stats(prev, team)[keep]
+        t = a[a.Picks >= min_games].merge(b[b.Picks >= min_games], on="Hero", suffixes=(" now", " before"))
+        t["Δ Pick %"] = t["Pick % now"] - t["Pick % before"]
+    else:
+        keep = ["Hero A", "Hero B", "Games", "Win %"]
+        t = pair_stats(cur, min_games, team)[keep].merge(pair_stats(prev, min_games, team)[keep],
+                                                         on=["Hero A", "Hero B"], suffixes=(" now", " before"))
     t["Δ Win %"] = t["Win % now"] - t["Win % before"]
     t = t[t["Δ Win %"] > 0] if up else t[t["Δ Win %"] < 0]
-    return t.sort_values("Δ Win %", ascending=not up)
+    return t.sort_values("Δ Win %", ascending=not up), info

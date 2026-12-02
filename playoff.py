@@ -25,30 +25,56 @@ def _finished(m):
     return str(m.get("finished", "")).lower() in ("1", "true")
 
 
-def split_matches(matches):
-    """Pisahkan seri yang sudah/belum dimainkan. played=(A,B,pemenang 0/1/2,game A,game B); unplayed=(A,B,tanggal,bestof)."""
-    played, unplayed, teams = [], [], set()
+def _bo(m, s):
+    try:
+        return int(m.get("bestof"))
+    except (TypeError, ValueError):
+        return 2 if s == [1, 1] else max(3, 2 * max(s) - 1)
+
+
+def split_matches(matches, cutoff=None):
+    """Return (tim, played, unplayed, actual, full).
+    cutoff: seri yang tanggalnya SETELAH cutoff diperlakukan belum dimainkan; hasil nyatanya ada di `actual`
+    {(A,B,tanggal): (pemenang, game A, game B)}; `full` = semua seri selesai (untuk rank akhir nyata)."""
+    played, unplayed, teams, actual, full = [], [], set(), {}, []
+    cut = pd.to_datetime(cutoff, utc=True) if cutoff is not None else None
     for m in matches:
         o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
         if len(o) < 2 or not o[0] or not o[1] or "TBD" in (o[0].upper(), o[1].upper()):
             continue
         teams.update(o[:2])
-        w = str(m.get("winner", ""))
+        w, dt = str(m.get("winner", "")), str(m.get("date") or "")
         if w in ("1", "2") or (_finished(m) and w == "0"):
             s = [0, 0]
             for g in m.get("match2games", []):
                 gw = str(g.get("winner"))
                 if gw in ("1", "2"):
                     s[int(gw) - 1] += 1
-            played.append((o[0], o[1], int(w), s[0], s[1]))
+            rec = (o[0], o[1], int(w), s[0], s[1])
+            full.append(rec)
+            when = pd.to_datetime(dt, errors="coerce", utc=True)
+            if cut is not None and pd.notna(when) and when > cut:
+                unplayed.append((o[0], o[1], dt, _bo(m, s)))
+                actual[(o[0], o[1], dt)] = rec[2:]
+            else:
+                played.append(rec)
         elif not _finished(m):
             try:
                 bo = int(m.get("bestof") or 3)
             except (TypeError, ValueError):
                 bo = 3
-            unplayed.append((o[0], o[1], str(m.get("date") or ""), bo))
-    return sorted(teams), played, unplayed
+            unplayed.append((o[0], o[1], dt, bo))
+    unplayed.sort(key=lambda u: u[2])
+    return sorted(teams), played, unplayed, actual, full
 
+
+def actual_code(res):
+    w, sa, sb = res
+    return "DRAW" if w == 0 else (f"A{sa}{sb}" if w == 1 else f"B{sb}{sa}")
+
+
+def actual_label(a, b, res):
+    return f"Sesuai hasil nyata: {a} {res[1]}-{res[2]} {b}"
 
 def _base(teams, played):
     n = len(teams)
@@ -104,8 +130,11 @@ def outcome_table(bo, p):
     return rows
 
 
-def outcome_labels(a, b, bo):
-    lab = [("Acak", "random"), (f"{a} menang (skor acak)", "A*"), (f"{b} menang (skor acak)", "B*")]
+def outcome_labels(a, b, bo, actual=None):
+    lab = [("Acak", "random")]
+    if actual:
+        lab.append((actual_label(a, b, actual), actual_code(actual)))
+    lab += [(f"{a} menang (skor acak)", "A*"), (f"{b} menang (skor acak)", "B*")]
     for code, wa, wb, _ in outcome_table(bo if bo in (1, 2, 3, 5, 7) else 3, .5):
         lab.append(("Seri 1-1" if code == "DRAW" else f"{a if code[0] == 'A' else b} menang {max(wa, wb)}-{min(wa, wb)}", code))
     return lab
@@ -144,12 +173,14 @@ def simulate(teams, played, unplayed, forced, n_sim=5000, mode="strength", seed=
     return ranks
 
 
-def result_table(teams, ranks, n_sim, brackets, current):
+def result_table(teams, ranks, n_sim, brackets, current, final=None):
     n, pos = len(teams), np.arange(1, len(teams) + 1)
     df = pd.DataFrame({"Team": teams, "Rank sekarang": [current[t] for t in teams],
                        "Rata-rata rank": (ranks * pos).sum(1) / n_sim,
                        "Terbaik": [int(np.nonzero(r)[0].min() + 1) for r in ranks],
                        "Terburuk": [int(np.nonzero(r)[0].max() + 1) for r in ranks]})
+    if final:
+        df.insert(2, "Rank akhir nyata", [final.get(t) for t in teams])
     for b in brackets:
         s, e = int(b["start"]), min(int(b.get("end") or n), n)
         df[f"{b['name']} (%)"] = ranks[:, s - 1:e].sum(1) / n_sim * 100

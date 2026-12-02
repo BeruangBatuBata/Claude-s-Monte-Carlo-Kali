@@ -221,8 +221,12 @@ def synergy():
             m = core.counter_pairs(df, mg, team, opp).nlargest(25, "Win %")
             st.dataframe(m, hide_index=True, width="stretch", column_config=cfg)
     elif mode.startswith("Trending"):
-        st.caption("Win rate 7 hari terakhir data vs 7 hari sebelumnya. Turunkan 'minimal game' bila kosong.")
-        st.dataframe(core.trending(df, mg, mode.endswith("↑"), team).head(25), hide_index=True, width="stretch")
+        t1, t2 = st.columns(2)
+        level = t1.segmented_control("Tingkat", ["Duo hero", "Hero tunggal"], default="Duo hero") or "Duo hero"
+        nd = t2.slider("Jendela (hari bermain)", 2, 14, 7)
+        tab, info = core.trending(df, mg, mode.endswith("↑"), team, nd, level == "Hero tunggal")
+        st.caption(info)
+        st.dataframe(tab.head(25), hide_index=True, width="stretch")
     else:
         f1, f2 = st.columns(2)
         a1 = f1.selectbox("Hero fokus", heroes, index=None, placeholder="Opsional")
@@ -286,17 +290,21 @@ def draft():
 
 
 @st.cache_data(show_spinner="Menjalankan simulasi…")
-def _simulate(played, unplayed, forced, brackets, groups, n_sim, mode):
+def _simulate(played, unplayed, full, forced, brackets, groups, n_sim, mode, show_final):
     cur_all, res_all, heat = [], [], []
     for g, ts in groups.items():
         T = sorted(ts)
         if len(T) < 2:
             continue
-        P = [m for m in played if m[0] in ts and m[1] in ts]
-        U = [m for m in unplayed if m[0] in ts and m[1] in ts]
+        inside = lambda m: m[0] in ts and m[1] in ts
+        P, U = [m for m in played if inside(m)], [m for m in unplayed if inside(m)]
         cur = pm.standings(T, P)
         ranks = pm.simulate(T, P, U, forced, n_sim, mode)
-        res = pm.result_table(T, ranks, n_sim, brackets, dict(zip(cur.Team, cur.Rank)))
+        fin = None
+        if show_final:
+            f = pm.standings(T, [m for m in full if inside(m)])
+            fin = dict(zip(f.Team, f.Rank))
+        res = pm.result_table(T, ranks, n_sim, brackets, dict(zip(cur.Team, cur.Rank)), fin)
         h = pd.DataFrame(ranks / n_sim * 100, index=T, columns=range(1, len(T) + 1))
         heat.append(h.rename_axis(index="Team", columns="Rank").stack().rename("Peluang %").reset_index().assign(Grup=g))
         cur.insert(0, "Grup", g); res.insert(0, "Grup", g)
@@ -319,10 +327,23 @@ def playoff():
         info[s] = p
     sel = c2.multiselect("Stage", sorted(info), default=[s for s, p in info.items() if p < 40] or list(info))
     ms = [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in sel]
-    teams, played, unplayed = pm.split_matches(ms)
+    dates = sorted({str(m.get("date"))[:10] for m in ms if m.get("date")})
+    cut, pick = None, None
+    if len(dates) > 1:
+        pick = st.select_slider("Titik waktu simulasi", ["Awal musim"] + dates, value=dates[-1],
+                                help="Geser ke belakang untuk melihat peluang di tengah musim. Seri setelah titik ini "
+                                     "dianggap belum dimainkan, sehingga hasilnya bisa Anda ubah di bagian skenario.")
+        if pick != dates[-1]:
+            cut = pd.Timestamp("1970-01-01") if pick == "Awal musim" else pd.Timestamp(pick) + pd.Timedelta(hours=23, minutes=59)
+    teams, played, unplayed, actual, full = pm.split_matches(ms, cut)
     if len(teams) < 2:
         st.warning("Tidak ada pertandingan untuk pilihan ini.")
         return
+    if actual:
+        st.caption(f"{len(actual)} seri yang sebenarnya sudah dimainkan setelah {pick} diperlakukan belum dimainkan.")
+    elif not unplayed:
+        st.info("Semua seri pada pilihan ini sudah selesai, jadi hasilnya pasti. Geser **Titik waktu simulasi** ke belakang "
+                "untuk melihat peluang di tengah musim atau mengubah hasil sebuah seri.")
     cfg = pm.load_config(tour)
     fmts = {"single_table": "Satu tabel", "groups": "Grup"}
     fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get,
@@ -335,20 +356,28 @@ def playoff():
         groups = {}
         for t, g in zip(ge.Team, ge.Grup):
             groups.setdefault(str(g), []).append(t)
-    st.caption("Bracket: peringkat (dalam grup bila format Grup) → nasib tim. Kosongkan 'end' untuk sampai peringkat terakhir.")
+    st.caption("Bracket: peringkat (dalam grup bila format Grup) menentukan nasib tim. Kosongkan 'end' untuk sampai peringkat terakhir.")
     be = st.data_editor(pd.DataFrame(cfg["brackets"]), num_rows="dynamic", key=f"br_{tour}", width="stretch",
                         column_config={"start": st.column_config.NumberColumn("start", min_value=1, step=1),
                                        "end": st.column_config.NumberColumn("end", min_value=1, step=1),
                                        "name": st.column_config.TextColumn("name")})
     brackets = [{"start": int(r["start"]), "end": None if pd.isna(r.get("end")) else int(r["end"]), "name": str(r["name"])}
                 for r in be.to_dict("records") if pd.notna(r.get("start")) and pd.notna(r.get("name"))]
+    fkey = lambda a, b, dt: f"fo_{tour}_{a}_{b}_{dt}_{int((a, b, dt) in actual)}"
     forced = {}
     with st.expander(f"Atur skenario ({len(unplayed)} seri belum dimainkan)"):
-        for k, (a, b, dt, bo) in enumerate(unplayed):
-            lab = pm.outcome_labels(a, b, bo)
-            pick = st.selectbox(f"{a} vs {b} · BO{bo} · {dt[:10]}", [x for x, _ in lab], key=f"fo_{tour}_{k}")
-            if dict(lab)[pick] != "random":
-                forced[(a, b, dt)] = dict(lab)[pick]
+        if actual:
+            def _use_actual():
+                for a, b, dt, bo in unplayed:
+                    if (a, b, dt) in actual:
+                        st.session_state[fkey(a, b, dt)] = pm.actual_label(a, b, actual[(a, b, dt)])
+            st.button("Pakai hasil nyata untuk semua seri ini", on_click=_use_actual,
+                      help="Lalu ubah hanya seri yang ingin Anda uji hasil berbeda.")
+        for a, b, dt, bo in unplayed:
+            lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
+            pk = st.selectbox(f"{dt[:10]} · {a} vs {b} · BO{bo}", [x for x, _ in lab], key=fkey(a, b, dt))
+            if dict(lab)[pk] != "random":
+                forced[(a, b, dt)] = dict(lab)[pk]
     c1, c2 = st.columns([2, 1])
     mode = {"Berdasarkan kekuatan tim": "strength", "Peluang game 50/50": "even"}[
         c1.segmented_control("Model peluang", ["Berdasarkan kekuatan tim", "Peluang game 50/50"],
@@ -358,20 +387,36 @@ def playoff():
         st.session_state["po_ran"] = True
     if not st.session_state.get("po_ran"):
         return
-    cur, res, heat = _simulate(tuple(played), tuple(unplayed), forced, brackets, groups, n_sim, mode)
+    cur, res, heat = _simulate(tuple(played), tuple(unplayed), tuple(full), forced, brackets, groups, n_sim, mode, bool(actual))
     multi = len(groups) > 1
-    st.subheader("Klasemen saat ini")
+    st.subheader("Klasemen pada titik waktu ini")
     st.dataframe(cur if multi else cur.drop(columns="Grup"), hide_index=True, width="stretch")
     st.subheader("Peluang akhir")
     cfgc = {c: st.column_config.ProgressColumn(c, format="%.1f%%", min_value=0, max_value=100) for c in res if c.endswith("(%)")}
     cfgc["Rata-rata rank"] = st.column_config.NumberColumn(format="%.2f")
     st.dataframe(res if multi else res.drop(columns="Grup"), hide_index=True, width="stretch", column_config=cfgc)
-    st.subheader("Sebaran peringkat")
-    st.altair_chart(alt.Chart(heat).mark_rect().encode(
-        x=alt.X("Rank:O", title="Peringkat"), y=alt.Y("Team:N", sort=list(res.Team), title=None),
-        color=alt.Color("Peluang %:Q", scale=alt.Scale(scheme="blues"), legend=None),
-        tooltip=["Team", "Rank", alt.Tooltip("Peluang %:Q", format=".1f")]).properties(height=max(200, 28 * len(res))),
-        width="stretch")
+    t1, t2 = st.tabs(["Peluang per bracket", "Sebaran peringkat"])
+    order = list(res.Team)
+    with t1:
+        bc = [c for c in res if c.endswith("(%)")]
+        long = res.melt(id_vars=["Team"], value_vars=bc, var_name="Bracket", value_name="Peluang %")
+        long["Bracket"] = long.Bracket.str.replace(" (%)", "", regex=False)
+        st.altair_chart(alt.Chart(long).mark_bar().encode(
+            y=alt.Y("Team:N", sort=order, title=None), x=alt.X("Peluang %:Q", title=None, scale=alt.Scale(domain=[0, 100])),
+            color=alt.Color("Bracket:N", sort=[b["name"] for b in brackets], legend=alt.Legend(orient="bottom", title=None)),
+            tooltip=["Team", "Bracket", alt.Tooltip("Peluang %:Q", format=".1f")]).properties(height=max(200, 30 * len(order))),
+            width="stretch")
+    with t2:
+        base = alt.Chart(heat).encode(x=alt.X("Rank:O", title="Peringkat", axis=alt.Axis(labelAngle=0)),
+                                      y=alt.Y("Team:N", sort=order, title=None))
+        rect = base.mark_rect(cornerRadius=3, stroke="#0E1117", strokeWidth=2).encode(
+            color=alt.Color("Peluang %:Q", scale=alt.Scale(type="sqrt", domain=[0, 100], range=["#1E2638", "#6C8CFF"]), legend=None),
+            tooltip=["Team", "Rank", alt.Tooltip("Peluang %:Q", format=".1f")])
+        text = base.mark_text(fontSize=12).encode(
+            text=alt.condition(alt.datum["Peluang %"] >= 1, alt.Text("Peluang %:Q", format=".0f"), alt.value("")),
+            color=alt.condition(alt.datum["Peluang %"] > 55, alt.value("#0E1117"), alt.value("#E6E9F0")))
+        st.altair_chart((rect + text).properties(height=max(200, 32 * len(order))), width="stretch")
+        st.caption("Angka = peluang (%) tim itu finis di peringkat tersebut. Kosong = di bawah 1%.")
     st.download_button("⬇️ Unduh config (taruh di configs/)", json.dumps(
         {"format": fmt, "groups": {g: ts for g, ts in groups.items()} if fmt == "groups" else {}, "brackets": brackets},
         indent=2, ensure_ascii=False), f"{tour.replace(' ', '_')}.json", "application/json")
