@@ -1,5 +1,5 @@
 """Pengambilan data Liquipedia: penemuan turnamen otomatis, pagination, cache, progres."""
-import json, os, requests, pandas as pd, streamlit as st
+import json, os, re, requests, pandas as pd, streamlit as st
 import core
 
 BASE, PAGE, DATA_DIR, WIKI = "https://api.liquipedia.net/api/v3", 500, "data", "mobilelegends"
@@ -67,26 +67,33 @@ def diagnose(since_year, max_tier):
         return {"error": str(e), "params": params}
 
 
+_SEASONISH = re.compile(r"^(season|spring|summer|autumn|fall|winter|split|stage|qualifier|s)[_ ]?\d*$|^\d{4}$", re.I)
+
+
 def _entry(r):
-    """Ubah satu catatan turnamen API ke format registry. Region/league/split diturunkan dari aturan sederhana."""
+    """Ubah catatan turnamen API ke format registry. Region diturunkan dari nama halaman (heuristik),
+    league dari `seriespage`, split dari tanggal mulai (Jan-Jun = Split 1, Jul-Des = Split 2)."""
     p = (r.get("pagename") or "").replace(" ", "_")
     parts = [x for x in p.split("/") if x]
-    sd, ed = str(r.get("startdate") or "")[:10], str(r.get("enddate") or "")[:10]
+    unk = lambda s: "" if s.startswith("0000") else s  # "0000-01-01" = tanggal belum diketahui
+    sd, ed = unk(str(r.get("startdate") or "")[:10]), unk(str(r.get("enddate") or "")[:10])
     d, e = pd.to_datetime(sd, errors="coerce"), pd.to_datetime(ed, errors="coerce")
     today = pd.Timestamp.now("UTC").tz_localize(None).normalize()
-    final = str(r.get("status") or "").lower() == "finished" or (pd.notna(e) and e < today - pd.Timedelta(days=3))
-    nm = lambda s: s.replace("_", " ")
-    if len(parts) >= 3 and not parts[1].isdigit():
-        league, region = nm(f"{parts[0]} {parts[1]}"), nm(parts[1])
-    elif len(parts) == 2:
-        league, region = nm(parts[0]), "International"
-    else:
-        league, region = nm(parts[0]) if parts else "Uncategorized", "Lainnya"
+    fin = str(r.get("status") or "").lower() == "finished"
+    if pd.notna(e):
+        final = fin or e < today - pd.Timedelta(days=3)
+    else:  # tanggal selesai tidak diketahui: anggap selesai bila sudah mulai > 120 hari lalu
+        final = fin or (pd.notna(d) and d < today - pd.Timedelta(days=120))
+    nm = lambda s: s.replace("_", " ").replace("/", " ").strip()
+    rest = [x for x in parts[1:] if not _SEASONISH.match(x)]
+    region = nm(rest[0]) if rest else "International"
+    series = (r.get("seriespage") or "").strip()
+    league = nm(series) if series else (nm(" ".join([parts[0]] + rest[:1])) if parts else "Uncategorized")
     year = int(d.year) if pd.notna(d) else None
     return {"path": p, "name": r.get("name") or r.get("tickername") or nm(p), "region": region, "league": league,
             "year": year, "split": f"{year} Split {1 if d.month <= 6 else 2}" if year else "Uncategorized",
-            "live": not final, "final": final, "start": sd, "end": ed, "auto": True}
-
+            "live": not final, "final": final, "upcoming": bool(pd.notna(d) and d > today), "patch": r.get("patch") or "",
+            "start": sd, "end": "" if pd.isna(e) else ed, "auto": True}
 
 def get_registry(manual, since_year=2024, max_tier=3):
     """Daftar turnamen = hasil penemuan API + daftar manual. Label/region manual menang; status SELESAI dari API
@@ -181,11 +188,12 @@ def tournament_picker(registry):
         reg = st.multiselect("Region", regions)
         spl = st.multiselect("Split", splits)
         lg = st.multiselect("League", leagues)
+        hide_up = st.checkbox("Sembunyikan yang belum mulai", value=True)
     names = [n for n, v in registry.items()
              if (not reg or g(v, "region") in reg) and (not spl or g(v, "split") in spl)
-             and (not lg or g(v, "league") in lg)]
+             and (not lg or g(v, "league") in lg) and not (hide_up and v.get("upcoming"))]
     c1, c2 = st.columns(2)
     c1.button(f"＋ Tambah {len(names)} hasil", on_click=_add, args=(names,), disabled=not names, width="stretch")
     c2.button("Kosongkan", on_click=_clear, width="stretch")
     return st.multiselect("Turnamen dipilih", list(registry), key="picked",
-                          format_func=lambda n: n + (" 🔴 live" if registry[n].get("live") else ""))
+                          format_func=lambda n: n + (" ⏳ belum mulai" if registry[n].get("upcoming") else " 🔴 live" if registry[n].get("live") else ""))
