@@ -73,11 +73,10 @@ with st.sidebar:
             keys = loader.tournament_picker(REG)
             go = st.button("Muat / segarkan data", type="primary", disabled=not keys)
             if go or st.session_state.pop("auto_load", False):
-                if go:
-                    loader.clear_live_cache()
                 bar = st.progress(0.0, text="Memulai…")
                 st.session_state["raw"] = loader.load_many(
-                    keys, REG, lambda i, n, name: bar.progress(i / n, text=f"{name} ({i + 1}/{n})" if name else "Selesai"))
+                    keys, REG, lambda i, n, name: bar.progress(i / n, text=f"{name} ({i + 1}/{n})" if name else "Selesai"),
+                    force=go)
                 bar.empty()
                 st.query_params["t"] = keys
             if "raw" in st.session_state:
