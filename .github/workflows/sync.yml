@@ -1,10 +1,29 @@
-"""Sinkronisasi data Liquipedia ke folder data/ (dijalankan terjadwal oleh GitHub Actions, atau manual).
-Butuh variabel lingkungan LIQUIPEDIA_API_KEY. Opsional: SINCE_YEAR (bawaan 2024), MAX_TIER (bawaan 3)."""
-import os
-try:
-    from utils.tournaments import ALL_TOURNAMENTS
-except ImportError:
-    from tournaments import ALL_TOURNAMENTS
-import loader
+name: Sinkronisasi data Liquipedia
 
-loader.sync_all(ALL_TOURNAMENTS, int(os.environ.get("SINCE_YEAR", "2024")), int(os.environ.get("MAX_TIER", "3")))
+on:
+  schedule:
+    - cron: "17 */3 * * *"   # tiap 3 jam; ubah sesuai kebutuhan
+  workflow_dispatch:          # tombol jalankan manual di tab Actions
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python sync.py
+        env:
+          LIQUIPEDIA_API_KEY: ${{ secrets.LIQUIPEDIA_API_KEY }}
+      - name: Commit data bila berubah
+        run: |
+          git config user.name "data-sync"
+          git config user.email "data-sync@users.noreply.github.com"
+          git add data
+          git diff --staged --quiet || (git commit -m "Sinkronisasi data" && git push)
