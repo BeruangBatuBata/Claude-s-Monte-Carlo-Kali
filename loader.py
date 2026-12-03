@@ -3,6 +3,7 @@ import json, os, re, time, requests, pandas as pd, streamlit as st
 import core
 
 BASE, PAGE, DATA_DIR, WIKI = "https://api.liquipedia.net/api/v3", 500, "data", "mobilelegends"
+VERSION = 3  # dinaikkan tiap perubahan antarmuka; app.py memeriksanya agar file yang tidak cocok langsung ketahuan
 
 
 def _headers():
@@ -79,14 +80,41 @@ def diagnose(since_year, max_tier):
         return {"error": str(e), "params": params}
 
 
-_SEASONISH = re.compile(r"^(season|spring|summer|autumn|fall|winter|split|stage|qualifier|s)[_ ]?\d*$|^\d{4}$", re.I)
+INTL = ("msc", "world_championship", "esports_nations", "esports_world_cup", "asian_games", "sea_games", "iesf")
+
+
+def _region(r):
+    """International untuk seri global yang dikenal; selain itu region lokasi dari API; selain itu Lainnya."""
+    key = f'{r.get("seriespage") or ""} {r.get("pagename") or ""}'.lower()
+    if any(k in key for k in INTL):
+        return "International"
+    loc = r.get("locations")
+    if isinstance(loc, str):
+        try:
+            loc = json.loads(loc)
+        except ValueError:
+            loc = {}
+    reg = ((loc or {}).get("region1") or "").strip()
+    return reg.title() if reg else "Lainnya"
+
+
+def diagnose_matches(path):
+    """Contoh pertandingan untuk satu halaman: untuk memeriksa field `parent` dan struktur babak."""
+    params = {"wiki": WIKI, "limit": 3, "conditions": f"[[parent::{path}]]"}
+    try:
+        r = requests.get(f"{BASE}/match", headers=_headers(), timeout=30, params=params)
+        res = (r.json() or {}).get("result", [])
+        keys = ["match2id", "parent", "parentname", "tournament", "pagename", "section", "stage", "date", "finished", "bestof", "winner"]
+        return {"status": r.status_code, "params": params, "jumlah_contoh": len(res),
+                "semua_field": sorted(res[0]) if res else [], "contoh": [{k: m[k] for k in keys if k in m} for m in res]}
+    except Exception as e:
+        return {"error": str(e), "params": params}
 
 
 def _entry(r):
-    """Ubah catatan turnamen API ke format registry. Region diturunkan dari nama halaman (heuristik),
-    league dari `seriespage`, split dari tanggal mulai (Jan-Jun = Split 1, Jul-Des = Split 2)."""
+    """Ubah catatan turnamen API ke format registry. League dari `seriespage` (kosong = Lainnya), region dari data,
+    split dari tanggal mulai (Jan-Jun = Split 1, Jul-Des = Split 2)."""
     p = (r.get("pagename") or "").replace(" ", "_")
-    parts = [x for x in p.split("/") if x]
     unk = lambda s: "" if s.startswith("0000") else s  # "0000-01-01" = tanggal belum diketahui
     sd, ed = unk(str(r.get("startdate") or "")[:10]), unk(str(r.get("enddate") or "")[:10])
     d, e = pd.to_datetime(sd, errors="coerce"), pd.to_datetime(ed, errors="coerce")
@@ -97,19 +125,19 @@ def _entry(r):
     else:  # tanggal selesai tidak diketahui: anggap selesai bila sudah mulai > 120 hari lalu
         final = fin or (pd.notna(d) and d < today - pd.Timedelta(days=120))
     nm = lambda s: s.replace("_", " ").replace("/", " ").strip()
-    rest = [x for x in parts[1:] if not _SEASONISH.match(x)]
-    region = nm(rest[0]) if rest else "International"
     series = (r.get("seriespage") or "").strip()
-    league = nm(series) if series else (nm(" ".join([parts[0]] + rest[:1])) if parts else "Uncategorized")
     year = int(d.year) if pd.notna(d) else None
-    return {"path": p, "name": r.get("name") or r.get("tickername") or nm(p), "region": region, "league": league,
-            "year": year, "split": f"{year} Split {1 if d.month <= 6 else 2}" if year else "Uncategorized",
+    return {"path": p, "name": r.get("name") or r.get("tickername") or nm(p), "region": _region(r),
+            "league": nm(series) if series else "Lainnya", "year": year,
+            "split": f"{year} Split {1 if d.month <= 6 else 2}" if year else "Uncategorized",
             "live": not final, "final": final, "upcoming": bool(pd.notna(d) and d > today), "patch": r.get("patch") or "",
             "start": sd, "end": "" if pd.isna(e) else ed, "auto": True}
 
+
 def get_registry(manual, since_year=2024, max_tier=3, refresh=False, quiet=False):
-    """Daftar turnamen = hasil penemuan API + daftar manual. Label/region manual menang; status SELESAI dari API
-    menang atas flag live manual yang usang. Bila API gagal, hanya daftar manual dipakai. Return (registry, error)."""
+    """Daftar event = hasil penemuan API + daftar manual. Halaman yang alamatnya di bawah halaman event lain (babak,
+    kualifikasi, last chance, dst.) digabung ke event induknya, jadi satu event dimuat lengkap dengan semua babaknya.
+    Label manual menang; status SELESAI dari API menang atas flag live manual yang usang. Return (registry, error)."""
     n = lambda p: p.replace(" ", "_").lower()
     auto, err = {}, None
     try:
@@ -119,17 +147,44 @@ def get_registry(manual, since_year=2024, max_tier=3, refresh=False, quiet=False
                 auto[n(e["path"])] = e
     except Exception as ex:
         err = str(ex)
-    reg = {}
-    for name, m in manual.items():
-        e = dict(auto.pop(n(m["path"]), {"auto": False, "final": not m.get("live", False)}))
-        e.update({k: v for k, v in m.items() if k in ("path", "region", "league", "split", "year")})
-        e["live"] = bool(m.get("live", True)) and not e.get("final", False)
+    man = {n(m["path"]): (name, m) for name, m in manual.items()}
+    cands = set(auto) | set(man)
+    orig = lambda p: auto[p]["path"] if p in auto else man[p][1]["path"]
+
+    def root_of(p):  # awalan alamat terpendek yang juga merupakan event
+        s = p.split("/")
+        return next(("/".join(s[:i]) for i in range(1, len(s)) if "/".join(s[:i]) in cands), p)
+    groups = {}
+    for p in cands:
+        groups.setdefault(root_of(p), []).append(p)
+    events, lmap = [], {}
+    for root, members in groups.items():
+        kids = [p for p in members if p != root]
+        base = auto.get(root)
+        if root in man:
+            name, m = man[root]
+            e = dict(base or {"auto": False, "region": "Lainnya", "league": "Lainnya", "upcoming": False, "start": "", "end": ""})
+            e.update({k: v for k, v in m.items() if k in ("path", "region", "league", "split", "year")})
+            if base and m.get("league") and base["league"] != m["league"]:
+                lmap.setdefault(base["league"], set()).add(m["league"])
+            api_final = all([base["final"] if base else not m.get("live", False)] + [auto[p]["final"] for p in kids if p in auto])
+            e["live"] = bool(m.get("live", True)) and not api_final
+        else:
+            name, e = base["name"], dict(base)
+            e["live"] = not all([base["final"]] + [auto[p]["final"] for p in kids if p in auto])
         e["final"] = not e["live"]
-        reg[name] = e
-    for _, e in auto.items():
-        reg[e["name"] if e["name"] not in reg else f'{e["name"]} ({e["path"]})'] = e
-    key = lambda kv: kv[1].get("start") or str(kv[1].get("year") or "")
-    return dict(sorted(reg.items(), key=key, reverse=True)), err
+        e["paths"] = [e["path"]] + sorted(orig(p) for p in kids)
+        starts = [e.get("start")] + [auto[p]["start"] for p in kids if p in auto]
+        ends = [auto[p]["end"] for p in [root] + kids if p in auto]
+        e["start"] = e.get("start") or min([s for s in starts if s] or [""])
+        e["end"] = max([x for x in ends if x] or [""])
+        events.append((name, e))
+    one = {k: next(iter(v)) for k, v in lmap.items() if len(v) == 1}  # penyamaan hanya bila tidak ada konflik
+    reg = {}
+    for name, e in sorted(events, key=lambda kv: kv[1].get("start") or str(kv[1].get("year") or ""), reverse=True):
+        e["league"] = one.get(e.get("league"), e.get("league"))  # samakan nama liga dengan label manual
+        reg[name if name not in reg else f'{name} ({e["path"]})'] = e
+    return reg, err
 
 
 # ---------- pemuatan data ----------
@@ -154,6 +209,20 @@ def _write_json(path, obj):
         pass
 
 
+def _fetch_event(info):
+    """Ambil pertandingan dari halaman utama event dan semua halaman babaknya."""
+    out, seen = [], set()
+    for i, p in enumerate(info.get("paths") or [info["path"]]):
+        if i:
+            time.sleep(0.3)
+        for m in _fetch(p):
+            k = m.get("match2id")
+            if k is None or k not in seen:
+                seen.add(k)
+                out.append(m)
+    return out
+
+
 def load_one(key, info, force=False, quiet=False):
     """Return (data, sumber). Turnamen selesai: snapshot di disk dipakai selamanya. Turnamen live: snapshot dipakai
     bila umurnya < 60 menit, selain itu ambil dari API (force=True memaksa). quiet: tulis hanya bila data berubah."""
@@ -164,7 +233,7 @@ def load_one(key, info, force=False, quiet=False):
     age = None if at is None else (pd.Timestamp.now("UTC") - pd.Timestamp(at)).total_seconds() / 60
     if data is not None and (final or (not force and age is not None and age < LIVE_TTL_MIN)):
         return data, "disk" + ("" if age is None else f" · {int(age)} mnt")
-    new = _fetch(info["path"])
+    new = _fetch_event(info)
     if not (quiet and data == new and at is not None):
         _write_json(f, {"fetched_at": _now(), "matches": new})
     return new, "API"
@@ -183,7 +252,7 @@ def load_many(keys, registry, progress=None, force=False):
             allm += ms
             frames.append(fr)
             last = fr.date.max() if len(fr) else pd.NaT
-            rows.append({"Turnamen": k, "Sumber": src, "Seri": len(ms), "Game": len(fr),
+            rows.append({"Turnamen": k, "Halaman": len(registry[k].get("paths") or [1]), "Sumber": src, "Seri": len(ms), "Game": len(fr),
                          "Match terakhir": "-" if pd.isna(last) else f"{last:%Y-%m-%d}"})
         except Exception as e:
             st.error(f"{k}: {e}")
@@ -225,21 +294,23 @@ def _clear():
 
 
 def tournament_picker(registry):
-    """3 filter + 1 daftar pilihan (state tunggal, tanpa sinkronisasi manual)."""
-    g = lambda v, k: v.get(k) or "Uncategorized"
-    regions = sorted({g(v, "region") for v in registry.values()}, key=lambda r: (r != "International", r))
+    """Filter Liga, Split, Region + satu daftar pilihan (state tunggal). Event memuat semua babak/kualifikasinya."""
+    g = lambda v, k: v.get(k) or "Lainnya"
+    last = lambda x: (x == "Lainnya", x.lower())
+    leagues = sorted({g(v, "league") for v in registry.values()}, key=last)
     splits = sorted({g(v, "split") for v in registry.values()}, reverse=True)
-    leagues = sorted({g(v, "league") for v in registry.values()})
+    regions = sorted({g(v, "region") for v in registry.values()}, key=lambda r: (r == "Lainnya", r != "International", r))
     with st.expander("Filter turnamen", expanded=True):
-        reg = st.multiselect("Region", regions)
+        lg = st.multiselect("Liga", leagues)
         spl = st.multiselect("Split", splits)
-        lg = st.multiselect("League", leagues)
+        reg = st.multiselect("Region", regions)
         hide_up = st.checkbox("Sembunyikan yang belum mulai", value=True)
     names = [n for n, v in registry.items()
-             if (not reg or g(v, "region") in reg) and (not spl or g(v, "split") in spl)
-             and (not lg or g(v, "league") in lg) and not (hide_up and v.get("upcoming"))]
+             if (not lg or g(v, "league") in lg) and (not spl or g(v, "split") in spl)
+             and (not reg or g(v, "region") in reg) and not (hide_up and v.get("upcoming"))]
     c1, c2 = st.columns(2)
     c1.button(f"＋ Tambah {len(names)} hasil", on_click=_add, args=(names,), disabled=not names, width="stretch")
     c2.button("Kosongkan", on_click=_clear, width="stretch")
-    return st.multiselect("Turnamen dipilih", list(registry), key="picked",
-                          format_func=lambda n: n + (" ⏳ belum mulai" if registry[n].get("upcoming") else " 🔴 live" if registry[n].get("live") else ""))
+    tag = lambda n: (f" · {len(registry[n]['paths'])} halaman" if len(registry[n].get("paths") or []) > 1 else "") + \
+        (" ⏳ belum mulai" if registry[n].get("upcoming") else " 🔴 live" if registry[n].get("live") else "")
+    return st.multiselect("Turnamen dipilih", list(registry), key="picked", format_func=lambda n: n + tag(n))

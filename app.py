@@ -14,6 +14,10 @@ except ImportError:
         ALL_TOURNAMENTS = {}
 
 st.set_page_config(page_title="MLBB Analytics", page_icon="🎮", layout="wide")
+if getattr(loader, "VERSION", 0) < 3:
+    st.error("File loader.py di repositori masih versi lama dan tidak cocok dengan app.py. Ganti dengan loader.py dari "
+             "paket terbaru (barubaru-v2.zip), lalu Reboot app.")
+    st.stop()
 if os.path.exists("beruangbatubata.png"):
     st.logo("beruangbatubata.png")
 st.markdown("<style>.block-container{padding-top:2rem;max-width:1300px}"
@@ -59,11 +63,15 @@ with st.sidebar:
                 if b1.button("Perbarui daftar", width="stretch"):
                     loader.clear_registry_cache()
                 diag = b2.button("Tes API", width="stretch", help="Tampilkan contoh respons endpoint turnamen")
+                mpath = st.text_input("Path untuk tes match", value="MSC/2026", help="Contoh pertandingan satu halaman")
+                mdiag = st.button("Tes API (match)", width="stretch")
             REG, reg_err = loader.get_registry(ALL_TOURNAMENTS, int(since), int(tier))
             if reg_err:
                 st.warning(f"Daftar otomatis gagal, memakai daftar manual saja: {reg_err}")
             if diag:
                 st.json(loader.diagnose(int(since), int(tier)))
+            if mdiag:
+                st.json(loader.diagnose_matches(mpath))
             if "init" not in st.session_state:  # pulihkan pilihan dari URL (?t=Nama&t=Nama2) dan muat otomatis
                 st.session_state["init"] = True
                 qs = [k for k in st.query_params.get_all("t") if k in REG]
