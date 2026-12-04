@@ -14,7 +14,7 @@ except ImportError:
         ALL_TOURNAMENTS = {}
 
 st.set_page_config(page_title="MLBB Analytics", page_icon="🎮", layout="wide")
-if getattr(loader, "VERSION", 0) < 3:
+if getattr(loader, "VERSION", 0) < 4:
     st.error("File loader.py di repositori masih versi lama dan tidak cocok dengan app.py. Ganti dengan loader.py dari "
              "paket terbaru (barubaru-v2.zip), lalu Reboot app.")
     st.stop()
@@ -65,6 +65,7 @@ with st.sidebar:
                 diag = b2.button("Tes API", width="stretch", help="Tampilkan contoh respons endpoint turnamen")
                 mpath = st.text_input("Path untuk tes match", value="MSC/2026", help="Contoh pertandingan satu halaman")
                 mdiag = st.button("Tes API (match)", width="stretch")
+                bdiag = st.button("Tes API (bulk)", width="stretch", help="Uji pengambilan banyak turnamen sekaligus (3 permintaan)")
             REG, reg_err = loader.get_registry(ALL_TOURNAMENTS, int(since), int(tier))
             if reg_err:
                 st.warning(f"Daftar otomatis gagal, memakai daftar manual saja: {reg_err}")
@@ -72,6 +73,14 @@ with st.sidebar:
                 st.json(loader.diagnose(int(since), int(tier)))
             if mdiag:
                 st.json(loader.diagnose_matches(mpath))
+            if bdiag:
+                st.json(loader.diagnose_bulk(int(since), int(tier)))
+            with st.expander("Path terdeteksi"):
+                st.caption("Alamat halaman Liquipedia tiap event dan halaman babaknya. Salin path untuk Tes API (match).")
+                st.dataframe(pd.DataFrame([{"Event": k, "Liga": v.get("league"), "Path": v["path"],
+                                            "Halaman lain": ", ".join((v.get("paths") or [])[1:]),
+                                            "Live": bool(v.get("live"))} for k, v in REG.items()]),
+                             hide_index=True, width="stretch")
             if "init" not in st.session_state:  # pulihkan pilihan dari URL (?t=Nama&t=Nama2) dan muat otomatis
                 st.session_state["init"] = True
                 qs = [k for k in st.query_params.get_all("t") if k in REG]

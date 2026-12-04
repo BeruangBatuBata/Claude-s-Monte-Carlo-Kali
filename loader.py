@@ -3,7 +3,7 @@ import json, os, re, time, requests, pandas as pd, streamlit as st
 import core
 
 BASE, PAGE, DATA_DIR, WIKI = "https://api.liquipedia.net/api/v3", 500, "data", "mobilelegends"
-VERSION = 3  # dinaikkan tiap perubahan antarmuka; app.py memeriksanya agar file yang tidak cocok langsung ketahuan
+VERSION = 4  # dinaikkan tiap perubahan antarmuka; app.py memeriksanya agar file yang tidak cocok langsung ketahuan
 
 
 def _headers():
@@ -15,13 +15,51 @@ def _headers():
             raise RuntimeError("LIQUIPEDIA_API_KEY belum diisi (Secrets Streamlit atau variabel lingkungan)")
     return {"Authorization": f"Apikey {key}", "User-Agent": "HeroStatsCollector/1.0"}
 
+class RateLimited(RuntimeError):
+    """API membatasi permintaan (batas sekitar 60 per jam) atau tidak merespons."""
+
+
+_budget = {"limit": None, "used": 0}
+
+
+def set_budget(limit):
+    _budget.update(limit=limit, used=0)
+
+
+def budget_left():
+    return 10 ** 9 if _budget["limit"] is None else _budget["limit"] - _budget["used"]
+
+
+def _request(endpoint, params):
+    """Satu permintaan dengan retry. Timeout berulang atau HTTP 429 dianggap batas laju (RateLimited)."""
+    for attempt in range(3):
+        if budget_left() < 1:
+            raise RateLimited("jatah permintaan untuk proses ini habis")
+        _budget["used"] += 1
+        try:
+            r = requests.get(f"{BASE}/{endpoint}", headers=_headers(), timeout=30, params=params)
+        except requests.RequestException as e:
+            if attempt == 2:
+                raise RateLimited(f"API tidak merespons (timeout berulang), kemungkinan batas ±60 permintaan/jam: {e}")
+            time.sleep(5 * (attempt + 1))
+            continue
+        if r.status_code == 429:
+            try:
+                wait = int(r.headers.get("Retry-After", 30))
+            except (TypeError, ValueError):
+                wait = 30
+            if attempt == 2 or wait > 90:
+                raise RateLimited("API menolak permintaan (429): batas ±60 per jam tercapai")
+            time.sleep(wait)
+            continue
+        r.raise_for_status()
+        return r.json().get("result", [])
+
+
 def _get(endpoint, params):
     out, offset = [], 0
     while True:  # limit 500 per request → ambil halaman berikutnya sampai habis
-        r = requests.get(f"{BASE}/{endpoint}", headers=_headers(), timeout=30,
-                         params={"wiki": WIKI, "limit": PAGE, "offset": offset, **params})
-        r.raise_for_status()
-        batch = r.json().get("result", [])
+        batch = _request(endpoint, {"wiki": WIKI, "limit": PAGE, "offset": offset, **params})
         out += batch
         if len(batch) < PAGE:
             return out
@@ -96,6 +134,40 @@ def _region(r):
             loc = {}
     reg = ((loc or {}).get("region1") or "").strip()
     return reg.title() if reg else "Lainnya"
+
+
+def _probe(params):
+    """Satu permintaan uji kecil; kembalikan ringkasan (status, waktu, ukuran, jumlah, parent)."""
+    t0 = time.time()
+    try:
+        r = requests.get(f"{BASE}/match", headers=_headers(), timeout=60, params={"wiki": WIKI, **params})
+        try:
+            body = r.json()
+        except ValueError:
+            return {"status": r.status_code, "teks": r.text[:200]}
+        res = body.get("result", []) if isinstance(body, dict) else []
+        out = {"status": r.status_code, "detik": round(time.time() - t0, 2), "jumlah": len(res),
+               "ukuran_KB": round(len(r.content) / 1024)}
+        if res:
+            out["KB_per_match"] = round(len(r.content) / 1024 / len(res), 1)
+            out["parent"] = sorted({str(m.get("parent")) for m in res})[:6]
+        elif isinstance(body, dict):
+            out["respons"] = {k: v for k, v in body.items() if k != "result"}
+        return out
+    except Exception as e:
+        return {"error": str(e), "detik": round(time.time() - t0, 2)}
+
+
+def diagnose_bulk(since_year, max_tier):
+    """3 permintaan uji untuk rencana pengambilan banyak turnamen sekaligus: (1) filter global tanggal+tier tanpa
+    `parent`, (2) offset dalam (halaman ke-3 dst.), (3) beberapa `parent` sekaligus dengan OR."""
+    recent = (pd.Timestamp.now("UTC") - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+    c1 = f"[[date::>{recent}]] AND [[liquipediatier::<{max_tier + 1}]]"
+    c2 = f"[[date::>{since_year}-01-01]] AND [[liquipediatier::<{max_tier + 1}]]"
+    return {"1_global_tanggal_tier": _probe({"limit": 20, "conditions": c1, "order": "date desc"}),
+            "2_offset_dalam": _probe({"limit": 5, "offset": 1000, "conditions": c2, "order": "date desc"}),
+            "3_OR_dua_parent": _probe({"limit": 20, "conditions": "[[parent::MSC/2026]] OR [[parent::MPL/Indonesia/Season_17]]",
+                                      "order": "date desc"})}
 
 
 def diagnose_matches(path):
@@ -188,7 +260,7 @@ def get_registry(manual, since_year=2024, max_tier=3, refresh=False, quiet=False
 
 
 # ---------- pemuatan data ----------
-LIVE_TTL_MIN = 60
+LIVE_TTL_MIN, MIN_REFRESH_MIN = 240, 15
 _now = lambda: pd.Timestamp.now("UTC").isoformat()
 
 
@@ -211,11 +283,16 @@ def _write_json(path, obj):
 
 def _fetch_event(info):
     """Ambil pertandingan dari halaman utama event dan semua halaman babaknya."""
-    out, seen = [], set()
-    for i, p in enumerate(info.get("paths") or [info["path"]]):
+    norm = lambda p: str(p or "").replace(" ", "_").lower()
+    paths = info.get("paths") or [info["path"]]
+    out, seen, covered = [], set(), set()
+    for i, p in enumerate(paths):
+        if norm(p) in covered:  # babak ini sudah ikut terambil lewat halaman induk (pertandingan induk memuat `pagename` babak)
+            continue
         if i:
             time.sleep(0.3)
         for m in _fetch(p):
+            covered.add(norm(m.get("pagename")))
             k = m.get("match2id")
             if k is None or k not in seen:
                 seen.add(k)
@@ -223,17 +300,27 @@ def _fetch_event(info):
     return out
 
 
-def load_one(key, info, force=False, quiet=False):
-    """Return (data, sumber). Turnamen selesai: snapshot di disk dipakai selamanya. Turnamen live: snapshot dipakai
-    bila umurnya < 60 menit, selain itu ambil dari API (force=True memaksa). quiet: tulis hanya bila data berubah."""
+def _snap(key):
+    return os.path.join(DATA_DIR, f"{key.replace(' ', '_').replace('/', '_')}.json")  # nama sama dengan versi lama
+
+
+def load_one(key, info, force=False, quiet=False, fallback=True):
+    """Return (data, sumber). Selesai: snapshot di disk dipakai selamanya. Live: snapshot dipakai bila umurnya < 4 jam
+    (dengan force: < 15 menit, agar klik berulang tidak menghabiskan jatah API). Bila API gagal dan ada snapshot lama,
+    snapshot itu dipakai. quiet: tulis hanya bila data berubah."""
     final = info.get("final", not info.get("live", False))
-    f = os.path.join(DATA_DIR, f"{key.replace(' ', '_').replace('/', '_')}.json")  # nama sama dengan versi lama
+    f = _snap(key)
     d = _read_json(f)
     data, at = (d, None) if isinstance(d, list) else ((d or {}).get("matches"), (d or {}).get("fetched_at"))
     age = None if at is None else (pd.Timestamp.now("UTC") - pd.Timestamp(at)).total_seconds() / 60
-    if data is not None and (final or (not force and age is not None and age < LIVE_TTL_MIN)):
+    if data is not None and (final or (age is not None and age < (MIN_REFRESH_MIN if force else LIVE_TTL_MIN))):
         return data, "disk" + ("" if age is None else f" · {int(age)} mnt")
-    new = _fetch_event(info)
+    try:
+        new = _fetch_event(info)
+    except Exception:
+        if fallback and data is not None:
+            return data, "disk · usang (API gagal)"
+        raise
     if not (quiet and data == new and at is not None):
         _write_json(f, {"fetched_at": _now(), "matches": new})
     return new, "API"
@@ -267,21 +354,42 @@ def load_many(keys, registry, progress=None, force=False):
     return core.prepare(df)
 
 
-def sync_all(manual, since_year=2024, max_tier=3, pause=1.5):
-    """Dipakai sync.py (GitHub Actions): perbarui daftar turnamen dan snapshot data; lewati yang belum mulai."""
-    reg, err = get_registry(manual, since_year, max_tier, refresh=True, quiet=True)
+def sync_all(manual, since_year=2024, max_tier=3, budget=45, pause=1.0):
+    """Dipakai sync.py (GitHub Actions). Hemat jatah API (sekitar 60 permintaan/jam, dibagi dengan aplikasi): turnamen live
+    diperbarui dulu, lalu turnamen selesai yang belum punya snapshot (yang terbaru lebih dulu). Pengisian awal berlangsung
+    bertahap: run berikutnya melanjutkan yang tersisa. Berhenti rapi bila jatah habis."""
+    set_budget(budget)
+    reg, err = get_registry(manual, since_year, max_tier, quiet=True)
     if err:
         print("PERINGATAN daftar turnamen:", err)
+    live, backfill = [], []
     for name, info in reg.items():
         if info.get("upcoming"):
             continue
+        if not info.get("final", not info.get("live", False)):
+            live.append((name, info))
+        elif not os.path.exists(_snap(name)):
+            backfill.append((name, info))
+    backfill.sort(key=lambda t: t[1].get("start") or "", reverse=True)
+    done = 0
+    for name, info in live + backfill:
+        if budget_left() < 1:
+            break
+        if budget_left() < len(info.get("paths") or [1]):
+            continue  # tidak cukup untuk kasus terburuk; coba yang lebih kecil
         try:
-            ms, src = load_one(name, info, force=True, quiet=True)
+            ms, src = load_one(name, info, force=True, quiet=True, fallback=False)
+            done += 1
             print(f"{name}: {len(ms)} seri ({src})")
             if src == "API":
-                time.sleep(pause)  # jeda antar permintaan API
+                time.sleep(pause)
+        except RateLimited as e:
+            print("BERHENTI (jatah API):", e)
+            break
         except Exception as e:
             print(f"GAGAL {name}: {e}")
+    pending = sum(1 for n, _ in backfill if not os.path.exists(_snap(n)))
+    print(f"Selesai: {done} turnamen diproses, {_budget['used']}/{budget} permintaan terpakai, {pending} menunggu giliran")
     return reg
 
 

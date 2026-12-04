@@ -2,7 +2,7 @@ name: Sinkronisasi data Liquipedia
 
 on:
   schedule:
-    - cron: "17 */3 * * *"   # tiap 3 jam; ubah sesuai kebutuhan
+    - cron: "17 * * * *"   # tiap jam; tiap run dibatasi SYNC_BUDGET agar tidak melewati jatah API
   workflow_dispatch:          # tombol jalankan manual di tab Actions
 
 permissions:
@@ -21,6 +21,7 @@ jobs:
       - run: python sync.py
         env:
           LIQUIPEDIA_API_KEY: ${{ secrets.LIQUIPEDIA_API_KEY }}
+          SYNC_BUDGET: "45"
       - name: Commit data bila berubah
         run: |
           git config user.name "data-sync"
