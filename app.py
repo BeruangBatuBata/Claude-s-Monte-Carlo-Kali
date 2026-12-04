@@ -14,7 +14,7 @@ except ImportError:
         ALL_TOURNAMENTS = {}
 
 st.set_page_config(page_title="MLBB Analytics", page_icon="🎮", layout="wide")
-if getattr(loader, "VERSION", 0) < 4:
+if getattr(loader, "VERSION", 0) < 5:
     st.error("File loader.py di repositori masih versi lama dan tidak cocok dengan app.py. Ganti dengan loader.py dari "
              "paket terbaru (barubaru-v2.zip), lalu Reboot app.")
     st.stop()
@@ -90,10 +90,15 @@ with st.sidebar:
             keys = loader.tournament_picker(REG)
             go = st.button("Muat / segarkan data", type="primary", disabled=not keys)
             if go or st.session_state.pop("auto_load", False):
+                if go:  # pembaruan cepat: pertandingan terbaru semua turnamen dalam 1-2 permintaan
+                    try:
+                        loader.refresh_recent(REG, int(since), int(tier))
+                    except Exception as e:
+                        st.warning(f"Pembaruan cepat gagal, memakai snapshot yang ada: {e}")
                 bar = st.progress(0.0, text="Memulai…")
                 st.session_state["raw"] = loader.load_many(
                     keys, REG, lambda i, n, name: bar.progress(i / n, text=f"{name} ({i + 1}/{n})" if name else "Selesai"),
-                    force=go)
+                    force=False)
                 bar.empty()
                 st.query_params["t"] = keys
             if "raw" in st.session_state:

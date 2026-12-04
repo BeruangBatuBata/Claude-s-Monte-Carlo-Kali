@@ -1,9 +1,10 @@
 """Pengambilan data Liquipedia: penemuan turnamen otomatis, pagination, cache, progres."""
 import json, os, re, time, requests, pandas as pd, streamlit as st
+from collections import Counter, defaultdict
 import core
 
 BASE, PAGE, DATA_DIR, WIKI = "https://api.liquipedia.net/api/v3", 500, "data", "mobilelegends"
-VERSION = 4  # dinaikkan tiap perubahan antarmuka; app.py memeriksanya agar file yang tidak cocok langsung ketahuan
+VERSION = 5  # dinaikkan tiap perubahan antarmuka; app.py memeriksanya agar file yang tidak cocok langsung ketahuan
 
 
 def _headers():
@@ -261,6 +262,7 @@ def get_registry(manual, since_year=2024, max_tier=3, refresh=False, quiet=False
 
 # ---------- pemuatan data ----------
 LIVE_TTL_MIN, MIN_REFRESH_MIN = 240, 15
+BULK_FILE = os.path.join(DATA_DIR, "_bulk.json")
 _now = lambda: pd.Timestamp.now("UTC").isoformat()
 
 
@@ -304,16 +306,38 @@ def _snap(key):
     return os.path.join(DATA_DIR, f"{key.replace(' ', '_').replace('/', '_')}.json")  # nama sama dengan versi lama
 
 
+_norm = lambda p: str(p or "").replace(" ", "_").lower()
+
+
+def _read_snap(key):
+    """Return (pertandingan, fetched_at, sumber). Sumber: 'bulk' (hasil pengambilan global) atau 'event' (lengkap)."""
+    d = _read_json(_snap(key))
+    if isinstance(d, list):
+        return d, None, "event"
+    if isinstance(d, dict):
+        return d.get("matches"), d.get("fetched_at"), d.get("src", "event")
+    return None, None, None
+
+
+def _covered(info):
+    """Snapshot hasil bulk dianggap lengkap bila bulk sudah selesai, atau kursornya sudah melewati akhir event."""
+    s = _read_json(BULK_FILE) or {}
+    if s.get("complete"):
+        return True
+    end, cur = str(info.get("end") or "")[:10], str(s.get("cursor") or "")[:10]
+    return bool(end and cur and end < cur)
+
+
 def load_one(key, info, force=False, quiet=False, fallback=True):
-    """Return (data, sumber). Selesai: snapshot di disk dipakai selamanya. Live: snapshot dipakai bila umurnya < 4 jam
-    (dengan force: < 15 menit, agar klik berulang tidak menghabiskan jatah API). Bila API gagal dan ada snapshot lama,
+    """Return (data, sumber). Snapshot lengkap untuk event selesai dipakai selamanya. Event live: dipercaya bila sinkronisasi
+    global sudah lengkap (kecuali force), atau umurnya < 4 jam (force: < 15 menit). Bila API gagal dan ada snapshot,
     snapshot itu dipakai. quiet: tulis hanya bila data berubah."""
     final = info.get("final", not info.get("live", False))
-    f = _snap(key)
-    d = _read_json(f)
-    data, at = (d, None) if isinstance(d, list) else ((d or {}).get("matches"), (d or {}).get("fetched_at"))
+    data, at, src = _read_snap(key)
+    ok = data is not None and (src != "bulk" or _covered(info))
     age = None if at is None else (pd.Timestamp.now("UTC") - pd.Timestamp(at)).total_seconds() / 60
-    if data is not None and (final or (age is not None and age < (MIN_REFRESH_MIN if force else LIVE_TTL_MIN))):
+    synced = bool((_read_json(BULK_FILE) or {}).get("complete")) and not force
+    if ok and (final or synced or (age is not None and age < (MIN_REFRESH_MIN if force else LIVE_TTL_MIN))):
         return data, "disk" + ("" if age is None else f" · {int(age)} mnt")
     try:
         new = _fetch_event(info)
@@ -321,9 +345,102 @@ def load_one(key, info, force=False, quiet=False, fallback=True):
         if fallback and data is not None:
             return data, "disk · usang (API gagal)"
         raise
-    if not (quiet and data == new and at is not None):
-        _write_json(f, {"fetched_at": _now(), "matches": new})
+    if not (quiet and ok and data == new and at is not None):
+        _write_json(_snap(key), {"fetched_at": _now(), "src": "event", "matches": new})
     return new, "API"
+
+
+# ---------- pengambilan global (banyak turnamen sekaligus) ----------
+def _event_index(registry):
+    return {_norm(p): name for name, e in registry.items() for p in (e.get("paths") or [e.get("path")]) if p}
+
+
+def _event_for(idx, parent):
+    p = _norm(parent)
+    if p in idx:
+        return idx[p]
+    parts = p.split("/")
+    for i in range(len(parts) - 1, 0, -1):  # awalan alamat terdekat
+        if "/".join(parts[:i]) in idx:
+            return idx["/".join(parts[:i])]
+    return None
+
+
+def _merge_snapshot(key, matches):
+    """Gabungkan pertandingan ke snapshot event berdasarkan match2id; tulis hanya bila ada yang berubah."""
+    f = _snap(key)
+    d = _read_json(f)
+    old = d if isinstance(d, list) else ((d or {}).get("matches") or [])
+    by, changed = {m.get("match2id", id(m)): m for m in old}, d is None
+    for m in matches:
+        k = m.get("match2id")
+        if k is not None and by.get(k) != m:
+            by[k], changed = m, True
+    if changed:
+        src = d.get("src", "event") if isinstance(d, dict) else ("event" if isinstance(d, list) else "bulk")
+        _write_json(f, {"fetched_at": _now(), "src": src, "matches": list(by.values())})
+
+
+def bulk_sync(registry, since_year=2024, max_tier=3, budget_pages=30):
+    """Ambil pertandingan SEMUA turnamen sekaligus (filter tanggal+tier, tanpa `parent`; 500 seri per permintaan), lalu
+    pisahkan ke snapshot per event lewat `parent`. Berlanjut dari kursor tersimpan; setelah lengkap, tiap run hanya mengambil
+    beberapa hari terakhir (1-2 permintaan). Return ringkasan {pages, matches, complete, unmapped, error, limited}."""
+    s = _read_json(BULK_FILE) or {}
+    if s.get("since") != since_year or s.get("tier") != max_tier:
+        s = {}
+    today = pd.Timestamp.now("UTC").tz_localize(None).normalize()
+    start = pd.Timestamp(f"{since_year}-01-01") - pd.Timedelta(days=1)
+    cursor = pd.Timestamp(s["cursor"]) if s.get("cursor") else start
+    if s.get("complete"):
+        cursor -= pd.Timedelta(days=3)  # margin untuk koreksi hasil beberapa hari terakhir
+    saved, idx, unm = s.get("cursor"), _event_index(registry), defaultdict(set)
+    out = {"pages": 0, "matches": 0, "complete": False, "unmapped": {}, "error": None, "limited": False}
+    try:
+        while out["pages"] < budget_pages:
+            batch = _request("match", {"wiki": WIKI, "limit": PAGE, "order": "date asc",
+                                       "conditions": f"[[date::>{cursor:%Y-%m-%d}]] AND [[liquipediatier::<{max_tier + 1}]]"})
+            out["pages"] += 1
+            out["matches"] += len(batch)
+            by = defaultdict(list)
+            for m in batch:
+                ev = _event_for(idx, m.get("parent"))
+                if ev:
+                    by[ev].append(m)
+                else:
+                    unm[str(m.get("parent"))].add(m.get("match2id"))  # set: seri yang terambil dua kali tidak dihitung ganda
+            for ev, ms in by.items():
+                _merge_snapshot(ev, ms)
+            last = pd.to_datetime(str((batch[-1].get("date") if batch else "") or "")[:10], errors="coerce")
+            if len(batch) < PAGE or pd.isna(last):
+                out["complete"] = True
+                saved = min(last if pd.notna(last) else today, today).strftime("%Y-%m-%d")  # kursor tidak masuk ke masa depan
+                break
+            nxt = last - pd.Timedelta(days=1)
+            if nxt <= cursor:
+                nxt = last
+            if nxt <= cursor:
+                break  # tidak bisa maju (lebih dari satu halaman pada satu hari)
+            cursor = nxt
+            saved = cursor.strftime("%Y-%m-%d")
+    except RateLimited:
+        out["limited"] = True
+    except Exception as e:
+        out["error"] = str(e)
+    state = {"since": since_year, "tier": max_tier, "cursor": saved or start.strftime("%Y-%m-%d"),
+             "complete": out["complete"] or bool(s.get("complete"))}
+    if state != s:
+        _write_json(BULK_FILE, state)
+    out["unmapped"] = dict(sorted(((k, len(v)) for k, v in unm.items()), key=lambda kv: -kv[1])[:5])
+    return out
+
+
+def refresh_recent(registry, since_year=2024, max_tier=3):
+    """Dipakai tombol Muat/segarkan di aplikasi: pembaruan cepat untuk semua event (maks 4 permintaan)."""
+    set_budget(8)
+    try:
+        return bulk_sync(registry, since_year, max_tier, budget_pages=4)
+    finally:
+        set_budget(None)  # jangan sisakan batas yang akan membatasi pemanggilan lain di aplikasi
 
 
 def load_many(keys, registry, progress=None, force=False):
@@ -355,28 +472,34 @@ def load_many(keys, registry, progress=None, force=False):
 
 
 def sync_all(manual, since_year=2024, max_tier=3, budget=45, pause=1.0):
-    """Dipakai sync.py (GitHub Actions). Hemat jatah API (sekitar 60 permintaan/jam, dibagi dengan aplikasi): turnamen live
-    diperbarui dulu, lalu turnamen selesai yang belum punya snapshot (yang terbaru lebih dulu). Pengisian awal berlangsung
-    bertahap: run berikutnya melanjutkan yang tersisa. Berhenti rapi bila jatah habis."""
+    """Dipakai sync.py (GitHub Actions). Hemat jatah API (sekitar 60 permintaan/jam, dibagi dengan aplikasi): pertama
+    pengambilan global (bulk_sync). Event yang masih belum punya snapshot lengkap (mis. tier di luar filter) diambil
+    per-event setelah bulk lengkap; bila bulk gagal, event live juga diperbarui per-event. Berhenti rapi bila jatah habis."""
     set_budget(budget)
     reg, err = get_registry(manual, since_year, max_tier, quiet=True)
     if err:
         print("PERINGATAN daftar turnamen:", err)
-    live, backfill = [], []
+    res = bulk_sync(reg, since_year, max_tier, budget_pages=30)
+    print(f"Bulk: {res['pages']} permintaan, {res['matches']} seri, "
+          + ("lengkap" if res["complete"] else "belum lengkap (dilanjutkan run berikutnya)")
+          + (f", tanpa event: {res['unmapped']}" if res["unmapped"] else "")
+          + (f" | GALAT: {res['error']}" if res["error"] else "") + (" | jatah habis" if res["limited"] else ""))
+    if res["limited"] or (not res["complete"] and not res["error"]):
+        return reg
+    todo = []
     for name, info in reg.items():
         if info.get("upcoming"):
             continue
-        if not info.get("final", not info.get("live", False)):
-            live.append((name, info))
-        elif not os.path.exists(_snap(name)):
-            backfill.append((name, info))
-    backfill.sort(key=lambda t: t[1].get("start") or "", reverse=True)
+        data, _, src = _read_snap(name)
+        ok = data is not None and (src != "bulk" or _covered(info))
+        live = not info.get("final", not info.get("live", False))
+        if not ok or (live and res["error"]):
+            todo.append((name, info))
+    todo.sort(key=lambda t: t[1].get("start") or "", reverse=True)
     done = 0
-    for name, info in live + backfill:
-        if budget_left() < 1:
-            break
+    for name, info in todo:
         if budget_left() < len(info.get("paths") or [1]):
-            continue  # tidak cukup untuk kasus terburuk; coba yang lebih kecil
+            continue
         try:
             ms, src = load_one(name, info, force=True, quiet=True, fallback=False)
             done += 1
@@ -388,8 +511,7 @@ def sync_all(manual, since_year=2024, max_tier=3, budget=45, pause=1.0):
             break
         except Exception as e:
             print(f"GAGAL {name}: {e}")
-    pending = sum(1 for n, _ in backfill if not os.path.exists(_snap(n)))
-    print(f"Selesai: {done} turnamen diproses, {_budget['used']}/{budget} permintaan terpakai, {pending} menunggu giliran")
+    print(f"Per-event: {done} diproses, {_budget['used']}/{budget} permintaan terpakai")
     return reg
 
 
