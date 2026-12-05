@@ -77,7 +77,7 @@ def train(df):
     """Latih XGBoost & regresi logistik, validasi silang, pakai yang terbaik. Return (feat, model, acc, nama)."""
     d = df[(df.blue_picks.str.len() == 5) & (df.red_picks.str.len() == 5)]
     if len(d) < 50:
-        raise ValueError("Butuh minimal 50 game dengan 5 pick per sisi untuk melatih model.")
+        raise ValueError("Need at least 50 games with 5 picks per side to train the model.")
     heroes = sorted({h for c in ("blue_picks", "red_picks") for l in d[c] for h in l})
     f = Featurizer(heroes, sorted(set(d.blue) | set(d.red)))
     X = np.array([f.vec(_state(r)) for r in d.itertuples()])
@@ -113,32 +113,32 @@ def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True):
         s[tgt]["picks"][r] = h
         X.append(f.vec(s))
     pb = model.predict_proba(np.array(X))[:, 1]
-    d = pd.DataFrame(cands, columns=["Hero", "Peran"])
+    d = pd.DataFrame(cands, columns=["Hero", "Role"])
     d["p"] = (pb if side == "blue" else 1 - pb) * 100
     if phase == "PICK":
         return d.loc[d.groupby("Hero").p.idxmax()].nlargest(k, "p").rename(columns={"p": "Win prob %"})
-    return d.loc[d.groupby("Hero").p.idxmin()].nsmallest(k, "p").rename(columns={"p": "Win prob % jika dipick lawan"})
+    return d.loc[d.groupby("Hero").p.idxmin()].nsmallest(k, "p").rename(columns={"p": "Win prob % if picked by opponent"})
 
 
 def explain(picks):
     """Catatan komposisi tim; picks = {peran: hero}."""
     picks = {r: h for r, h in picks.items() if h}
     if not picks:
-        return ["Menunggu pick…"]
+        return ["Waiting for picks…"]
     if not HERO_PROFILES:
-        return ["Data profil hero (hero_data.py) tidak ditemukan."]
+        return ["Hero profile data (hero_data.py) not found."]
     tg, heroes = team_tags(picks), list(picks.values())
     out = []
     if not tg.get("Front-line") and not tg.get("Initiator"):
-        out.append("⚠️ Tidak punya front-line atau initiator yang tahan banting.")
+        out.append("⚠️ No durable front-line or initiator.")
     mg = sum("Magic" in HERO_DAMAGE_TYPE.get(h, []) for h in heroes)
     ph = sum("Physical" in HERO_DAMAGE_TYPE.get(h, []) for h in heroes)
-    if mg == 0 and ph > 1: out.append("⚠️ Kurang magic damage.")
-    elif ph == 0 and mg > 1: out.append("⚠️ Kurang physical damage.")
-    else: out.append("✅ Profil damage seimbang.")
-    if tg["High Mobility"] >= 2 and tg["Burst"] >= 2: out.append("📈 Potensi pick-off sangat baik.")
-    if tg["Poke"] >= 2 and tg["Long Range"] >= 1: out.append("📈 Komposisi poke & siege kuat.")
-    if tg["Initiator"] >= 1 and tg["AoE Damage"] >= 2: out.append("📈 Kuat di team fight.")
+    if mg == 0 and ph > 1: out.append("⚠️ Lacks magic damage.")
+    elif ph == 0 and mg > 1: out.append("⚠️ Lacks physical damage.")
+    else: out.append("✅ Balanced damage profile.")
+    if tg["High Mobility"] >= 2 and tg["Burst"] >= 2: out.append("📈 Strong pick-off potential.")
+    if tg["Poke"] >= 2 and tg["Long Range"] >= 1: out.append("📈 Strong poke & siege composition.")
+    if tg["Initiator"] >= 1 and tg["AoE Damage"] >= 2: out.append("📈 Strong in team fights.")
     return out
 
 def series_probs(p, n=3):

@@ -13,7 +13,7 @@ def _headers():
         try:
             key = st.secrets["LIQUIPEDIA_API_KEY"]
         except Exception:
-            raise RuntimeError("LIQUIPEDIA_API_KEY belum diisi (Secrets Streamlit atau variabel lingkungan)")
+            raise RuntimeError("LIQUIPEDIA_API_KEY is not set (Streamlit Secrets or environment variable)")
     return {"Authorization": f"Apikey {key}", "User-Agent": "HeroStatsCollector/1.0"}
 
 class RateLimited(RuntimeError):
@@ -35,13 +35,13 @@ def _request(endpoint, params):
     """Satu permintaan dengan retry. Timeout berulang atau HTTP 429 dianggap batas laju (RateLimited)."""
     for attempt in range(3):
         if budget_left() < 1:
-            raise RateLimited("jatah permintaan untuk proses ini habis")
+            raise RateLimited("the request quota for this process is exhausted")
         _budget["used"] += 1
         try:
             r = requests.get(f"{BASE}/{endpoint}", headers=_headers(), timeout=30, params=params)
         except requests.RequestException as e:
             if attempt == 2:
-                raise RateLimited(f"API tidak merespons (timeout berulang), kemungkinan batas ±60 permintaan/jam: {e}")
+                raise RateLimited(f"API is not responding (repeated timeouts), likely the ~60 requests/hour limit: {e}")
             time.sleep(5 * (attempt + 1))
             continue
         if r.status_code == 429:
@@ -50,7 +50,7 @@ def _request(endpoint, params):
             except (TypeError, ValueError):
                 wait = 30
             if attempt == 2 or wait > 90:
-                raise RateLimited("API menolak permintaan (429): batas ±60 per jam tercapai")
+                raise RateLimited("API rejected the request (429): the ~60 per hour limit was reached")
             time.sleep(wait)
             continue
         r.raise_for_status()
@@ -134,7 +134,7 @@ def _region(r):
         except ValueError:
             loc = {}
     reg = ((loc or {}).get("region1") or "").strip()
-    return reg.title() if reg else "Lainnya"
+    return reg.title() if reg else "Other"
 
 
 def _probe(params):
@@ -145,18 +145,18 @@ def _probe(params):
         try:
             body = r.json()
         except ValueError:
-            return {"status": r.status_code, "teks": r.text[:200]}
+            return {"status": r.status_code, "text": r.text[:200]}
         res = body.get("result", []) if isinstance(body, dict) else []
-        out = {"status": r.status_code, "detik": round(time.time() - t0, 2), "jumlah": len(res),
-               "ukuran_KB": round(len(r.content) / 1024)}
+        out = {"status": r.status_code, "seconds": round(time.time() - t0, 2), "count": len(res),
+               "size_KB": round(len(r.content) / 1024)}
         if res:
             out["KB_per_match"] = round(len(r.content) / 1024 / len(res), 1)
             out["parent"] = sorted({str(m.get("parent")) for m in res})[:6]
         elif isinstance(body, dict):
-            out["respons"] = {k: v for k, v in body.items() if k != "result"}
+            out["response"] = {k: v for k, v in body.items() if k != "result"}
         return out
     except Exception as e:
-        return {"error": str(e), "detik": round(time.time() - t0, 2)}
+        return {"error": str(e), "seconds": round(time.time() - t0, 2)}
 
 
 def diagnose_bulk(since_year, max_tier):
@@ -165,9 +165,9 @@ def diagnose_bulk(since_year, max_tier):
     recent = (pd.Timestamp.now("UTC") - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
     c1 = f"[[date::>{recent}]] AND [[liquipediatier::<{max_tier + 1}]]"
     c2 = f"[[date::>{since_year}-01-01]] AND [[liquipediatier::<{max_tier + 1}]]"
-    return {"1_global_tanggal_tier": _probe({"limit": 20, "conditions": c1, "order": "date desc"}),
-            "2_offset_dalam": _probe({"limit": 5, "offset": 1000, "conditions": c2, "order": "date desc"}),
-            "3_OR_dua_parent": _probe({"limit": 20, "conditions": "[[parent::MSC/2026]] OR [[parent::MPL/Indonesia/Season_17]]",
+    return {"1_global_date_tier": _probe({"limit": 20, "conditions": c1, "order": "date desc"}),
+            "2_deep_offset": _probe({"limit": 5, "offset": 1000, "conditions": c2, "order": "date desc"}),
+            "3_OR_two_parents": _probe({"limit": 20, "conditions": "[[parent::MSC/2026]] OR [[parent::MPL/Indonesia/Season_17]]",
                                       "order": "date desc"})}
 
 
@@ -178,8 +178,8 @@ def diagnose_matches(path):
         r = requests.get(f"{BASE}/match", headers=_headers(), timeout=30, params=params)
         res = (r.json() or {}).get("result", [])
         keys = ["match2id", "parent", "parentname", "tournament", "pagename", "section", "stage", "date", "finished", "bestof", "winner"]
-        return {"status": r.status_code, "params": params, "jumlah_contoh": len(res),
-                "semua_field": sorted(res[0]) if res else [], "contoh": [{k: m[k] for k in keys if k in m} for m in res]}
+        return {"status": r.status_code, "params": params, "sample_count": len(res),
+                "all_fields": sorted(res[0]) if res else [], "sample": [{k: m[k] for k in keys if k in m} for m in res]}
     except Exception as e:
         return {"error": str(e), "params": params}
 
@@ -201,7 +201,7 @@ def _entry(r):
     series = (r.get("seriespage") or "").strip()
     year = int(d.year) if pd.notna(d) else None
     return {"path": p, "name": r.get("name") or r.get("tickername") or nm(p), "region": _region(r),
-            "league": nm(series) if series else "Lainnya", "year": year,
+            "league": nm(series) if series else "Other", "year": year,
             "split": f"{year} Split {1 if d.month <= 6 else 2}" if year else "Uncategorized",
             "live": not final, "final": final, "upcoming": bool(pd.notna(d) and d > today), "patch": r.get("patch") or "",
             "start": sd, "end": "" if pd.isna(e) else ed, "auto": True}
@@ -236,7 +236,7 @@ def get_registry(manual, since_year=2024, max_tier=3, refresh=False, quiet=False
         base = auto.get(root)
         if root in man:
             name, m = man[root]
-            e = dict(base or {"auto": False, "region": "Lainnya", "league": "Lainnya", "upcoming": False, "start": "", "end": ""})
+            e = dict(base or {"auto": False, "region": "Other", "league": "Other", "upcoming": False, "start": "", "end": ""})
             e.update({k: v for k, v in m.items() if k in ("path", "region", "league", "split", "year")})
             if base and m.get("league") and base["league"] != m["league"]:
                 lmap.setdefault(base["league"], set()).add(m["league"])
@@ -338,12 +338,12 @@ def load_one(key, info, force=False, quiet=False, fallback=True):
     age = None if at is None else (pd.Timestamp.now("UTC") - pd.Timestamp(at)).total_seconds() / 60
     synced = bool((_read_json(BULK_FILE) or {}).get("complete")) and not force
     if ok and (final or synced or (age is not None and age < (MIN_REFRESH_MIN if force else LIVE_TTL_MIN))):
-        return data, "disk" + ("" if age is None else f" · {int(age)} mnt")
+        return data, "disk" + ("" if age is None else f" · {int(age)} min")
     try:
         new = _fetch_event(info)
     except Exception:
         if fallback and data is not None:
-            return data, "disk · usang (API gagal)"
+            return data, "disk · stale (API failed)"
         raise
     if not (quiet and ok and data == new and at is not None):
         _write_json(_snap(key), {"fetched_at": _now(), "src": "event", "matches": new})
@@ -436,6 +436,8 @@ def bulk_sync(registry, since_year=2024, max_tier=3, budget_pages=30):
 
 def refresh_recent(registry, since_year=2024, max_tier=3):
     """Dipakai tombol Muat/segarkan di aplikasi: pembaruan cepat untuk semua event (maks 4 permintaan)."""
+    s = _read_json(BULK_FILE) or {}
+    since_year, max_tier = s.get("since", since_year), s.get("tier", max_tier)  # ikuti parameter sinkronisasi, jangan mengulang dari awal
     set_budget(8)
     try:
         return bulk_sync(registry, since_year, max_tier, budget_pages=4)
@@ -456,8 +458,8 @@ def load_many(keys, registry, progress=None, force=False):
             allm += ms
             frames.append(fr)
             last = fr.date.max() if len(fr) else pd.NaT
-            rows.append({"Turnamen": k, "Halaman": len(registry[k].get("paths") or [1]), "Sumber": src, "Seri": len(ms), "Game": len(fr),
-                         "Match terakhir": "-" if pd.isna(last) else f"{last:%Y-%m-%d}"})
+            rows.append({"Tournament": k, "Pages": len(registry[k].get("paths") or [1]), "Source": src, "Series": len(ms), "Games": len(fr),
+                         "Latest match": "-" if pd.isna(last) else f"{last:%Y-%m-%d}"})
         except Exception as e:
             st.error(f"{k}: {e}")
     if progress:
@@ -467,7 +469,7 @@ def load_many(keys, registry, progress=None, force=False):
     st.session_state["loaded_at"] = pd.Timestamp.now("UTC")
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if df.empty:
-        raise RuntimeError("Tidak ada game selesai yang berhasil dimuat.")
+        raise RuntimeError("No finished games could be loaded.")
     return core.prepare(df)
 
 
@@ -478,12 +480,12 @@ def sync_all(manual, since_year=2024, max_tier=3, budget=45, pause=1.0):
     set_budget(budget)
     reg, err = get_registry(manual, since_year, max_tier, quiet=True)
     if err:
-        print("PERINGATAN daftar turnamen:", err)
+        print("WARNING tournament list:", err)
     res = bulk_sync(reg, since_year, max_tier, budget_pages=30)
-    print(f"Bulk: {res['pages']} permintaan, {res['matches']} seri, "
-          + ("lengkap" if res["complete"] else "belum lengkap (dilanjutkan run berikutnya)")
-          + (f", tanpa event: {res['unmapped']}" if res["unmapped"] else "")
-          + (f" | GALAT: {res['error']}" if res["error"] else "") + (" | jatah habis" if res["limited"] else ""))
+    print(f"Bulk: {res['pages']} requests, {res['matches']} series, "
+          + ("complete" if res["complete"] else "incomplete (continues in the next run)")
+          + (f", without event: {res['unmapped']}" if res["unmapped"] else "")
+          + (f" | ERROR: {res['error']}" if res["error"] else "") + (" | quota exhausted" if res["limited"] else ""))
     if res["limited"] or (not res["complete"] and not res["error"]):
         return reg
     todo = []
@@ -503,15 +505,15 @@ def sync_all(manual, since_year=2024, max_tier=3, budget=45, pause=1.0):
         try:
             ms, src = load_one(name, info, force=True, quiet=True, fallback=False)
             done += 1
-            print(f"{name}: {len(ms)} seri ({src})")
+            print(f"{name}: {len(ms)} series ({src})")
             if src == "API":
                 time.sleep(pause)
         except RateLimited as e:
-            print("BERHENTI (jatah API):", e)
+            print("STOPPED (API quota):", e)
             break
         except Exception as e:
-            print(f"GAGAL {name}: {e}")
-    print(f"Per-event: {done} diproses, {_budget['used']}/{budget} permintaan terpakai")
+            print(f"FAILED {name}: {e}")
+    print(f"Per-event: {done} processed, {_budget['used']}/{budget} requests used")
     return reg
 
 
@@ -525,22 +527,22 @@ def _clear():
 
 def tournament_picker(registry):
     """Filter Liga, Split, Region + satu daftar pilihan (state tunggal). Event memuat semua babak/kualifikasinya."""
-    g = lambda v, k: v.get(k) or "Lainnya"
-    last = lambda x: (x == "Lainnya", x.lower())
+    g = lambda v, k: v.get(k) or "Other"
+    last = lambda x: (x == "Other", x.lower())
     leagues = sorted({g(v, "league") for v in registry.values()}, key=last)
     splits = sorted({g(v, "split") for v in registry.values()}, reverse=True)
-    regions = sorted({g(v, "region") for v in registry.values()}, key=lambda r: (r == "Lainnya", r != "International", r))
-    with st.expander("Filter turnamen", expanded=True):
-        lg = st.multiselect("Liga", leagues)
+    regions = sorted({g(v, "region") for v in registry.values()}, key=lambda r: (r == "Other", r != "International", r))
+    with st.expander("Tournament filters", expanded=True):
+        lg = st.multiselect("League", leagues)
         spl = st.multiselect("Split", splits)
         reg = st.multiselect("Region", regions)
-        hide_up = st.checkbox("Sembunyikan yang belum mulai", value=True)
+        hide_up = st.checkbox("Hide tournaments that have not started", value=True)
     names = [n for n, v in registry.items()
              if (not lg or g(v, "league") in lg) and (not spl or g(v, "split") in spl)
              and (not reg or g(v, "region") in reg) and not (hide_up and v.get("upcoming"))]
     c1, c2 = st.columns(2)
-    c1.button(f"＋ Tambah {len(names)} hasil", on_click=_add, args=(names,), disabled=not names, width="stretch")
-    c2.button("Kosongkan", on_click=_clear, width="stretch")
-    tag = lambda n: (f" · {len(registry[n]['paths'])} halaman" if len(registry[n].get("paths") or []) > 1 else "") + \
-        (" ⏳ belum mulai" if registry[n].get("upcoming") else " 🔴 live" if registry[n].get("live") else "")
-    return st.multiselect("Turnamen dipilih", list(registry), key="picked", format_func=lambda n: n + tag(n))
+    c1.button(f"＋ Add {len(names)} results", on_click=_add, args=(names,), disabled=not names, width="stretch")
+    c2.button("Clear", on_click=_clear, width="stretch")
+    tag = lambda n: (f" · {len(registry[n]['paths'])} pages" if len(registry[n].get("paths") or []) > 1 else "") + \
+        (" ⏳ not started" if registry[n].get("upcoming") else " 🔴 live" if registry[n].get("live") else "")
+    return st.multiselect("Selected tournaments", list(registry), key="picked", format_func=lambda n: n + tag(n))

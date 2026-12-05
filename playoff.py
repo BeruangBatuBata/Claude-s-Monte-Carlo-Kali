@@ -37,7 +37,7 @@ def split_matches(matches, cutoff=None):
     cutoff: seri yang tanggalnya SETELAH cutoff diperlakukan belum dimainkan; hasil nyatanya ada di `actual`
     {(A,B,tanggal): (pemenang, game A, game B)}; `full` = semua seri selesai (untuk rank akhir nyata)."""
     played, unplayed, teams, actual, full = [], [], set(), {}, []
-    cut = pd.to_datetime(cutoff, utc=True) if cutoff is not None else None
+    cut = pd.Timestamp(cutoff).tz_localize(parsing.WIB).tz_convert("UTC") if cutoff is not None else None  # cutoff is WIB
     for m in matches:
         o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
         if len(o) < 2 or not o[0] or not o[1] or "TBD" in (o[0].upper(), o[1].upper()):
@@ -74,7 +74,7 @@ def actual_code(res):
 
 
 def actual_label(a, b, res):
-    return f"Sesuai hasil nyata: {a} {res[1]}-{res[2]} {b}"
+    return f"Actual result: {a} {res[1]}-{res[2]} {b}"
 
 def _base(teams, played):
     n = len(teams)
@@ -113,8 +113,8 @@ def standings(teams, played):
     D = GW - GL
     o = _order(W, D, np.zeros_like(Dp), Dp, np.zeros(len(teams)))
     return pd.DataFrame({"Rank": range(1, len(o) + 1), "Team": [teams[i] for i in o],
-                         "Seri (M-K)": [f"{W[i]}-{L[i]}" for i in o],
-                         "Game (M-K)": [f"{GW[i]}-{GL[i]}" for i in o], "Selisih": [int(D[i]) for i in o]})
+                         "Series (W-L)": [f"{W[i]}-{L[i]}" for i in o],
+                         "Games (W-L)": [f"{GW[i]}-{GL[i]}" for i in o], "Diff": [int(D[i]) for i in o]})
 
 
 def outcome_table(bo, p):
@@ -131,12 +131,12 @@ def outcome_table(bo, p):
 
 
 def outcome_labels(a, b, bo, actual=None):
-    lab = [("Acak", "random")]
+    lab = [("Random", "random")]
     if actual:
         lab.append((actual_label(a, b, actual), actual_code(actual)))
-    lab += [(f"{a} menang (skor acak)", "A*"), (f"{b} menang (skor acak)", "B*")]
+    lab += [(f"{a} wins (any score)", "A*"), (f"{b} wins (any score)", "B*")]
     for code, wa, wb, _ in outcome_table(bo if bo in (1, 2, 3, 5, 7) else 3, .5):
-        lab.append(("Seri 1-1" if code == "DRAW" else f"{a if code[0] == 'A' else b} menang {max(wa, wb)}-{min(wa, wb)}", code))
+        lab.append(("1-1 draw" if code == "DRAW" else f"{a if code[0] == 'A' else b} wins {max(wa, wb)}-{min(wa, wb)}", code))
     return lab
 
 
@@ -175,13 +175,13 @@ def simulate(teams, played, unplayed, forced, n_sim=5000, mode="strength", seed=
 
 def result_table(teams, ranks, n_sim, brackets, current, final=None):
     n, pos = len(teams), np.arange(1, len(teams) + 1)
-    df = pd.DataFrame({"Team": teams, "Rank sekarang": [current[t] for t in teams],
-                       "Rata-rata rank": (ranks * pos).sum(1) / n_sim,
-                       "Terbaik": [int(np.nonzero(r)[0].min() + 1) for r in ranks],
-                       "Terburuk": [int(np.nonzero(r)[0].max() + 1) for r in ranks]})
+    df = pd.DataFrame({"Team": teams, "Current rank": [current[t] for t in teams],
+                       "Avg. rank": (ranks * pos).sum(1) / n_sim,
+                       "Best": [int(np.nonzero(r)[0].min() + 1) for r in ranks],
+                       "Worst": [int(np.nonzero(r)[0].max() + 1) for r in ranks]})
     if final:
-        df.insert(2, "Rank akhir nyata", [final.get(t) for t in teams])
+        df.insert(2, "Actual final rank", [final.get(t) for t in teams])
     for b in brackets:
         s, e = int(b["start"]), min(int(b.get("end") or n), n)
         df[f"{b['name']} (%)"] = ranks[:, s - 1:e].sum(1) / n_sim * 100
-    return df.sort_values("Rata-rata rank").reset_index(drop=True)
+    return df.sort_values("Avg. rank").reset_index(drop=True)

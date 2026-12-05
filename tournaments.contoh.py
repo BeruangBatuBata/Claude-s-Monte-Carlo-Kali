@@ -1,4 +1,4 @@
-# CONTOH saja. Jangan menimpa tournaments.py Anda dengan file ini. Entri 'MSC 2026' dihapus karena ditemukan otomatis.
+# EXAMPLE only. Do not overwrite your own tournaments.py with this file. The 'MSC 2026' entry was removed because it is discovered automatically.
 ALL_TOURNAMENTS = {
     'MSC 2024': {'path': 'MSC/2024', 'region': 'International', 'year': 2024, 'live': False, 'league': 'MSC (Mid-Season Cup)', 'split': '2024 Split 2'},
     'MPL ID Season 17': {'path': 'MPL/Indonesia/Season_17', 'region': 'Indonesia', 'year': 2026, 'live': True, 'league': 'MPL Indonesia', 'split': '2026 Split 1'},

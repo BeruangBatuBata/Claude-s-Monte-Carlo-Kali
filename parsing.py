@@ -27,3 +27,15 @@ def get_stage_info(pagename, section):
     stage = (src.split("/")[-1] if "/" in src else src).replace("_", " ").strip() or "Uncategorized"
     low = stage.lower()
     return stage, next((p for p, kws in STAGE_RULES if any(k in low for k in kws)), 99)
+
+
+from datetime import timedelta as _td, timezone as _tz
+WIB = _tz(_td(hours=7))
+
+
+def to_wib(x):
+    """Liquipedia times are UTC; return a tz-naive Timestamp in WIB (UTC+7), or NaT."""
+    from datetime import timedelta, timezone
+    import pandas as pd
+    t = pd.to_datetime(x, errors="coerce", utc=True)
+    return t if pd.isna(t) else t.tz_convert(timezone(timedelta(hours=7))).tz_localize(None)

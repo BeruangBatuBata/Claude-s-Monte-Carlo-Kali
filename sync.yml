@@ -22,9 +22,11 @@ jobs:
         env:
           LIQUIPEDIA_API_KEY: ${{ secrets.LIQUIPEDIA_API_KEY }}
           SYNC_BUDGET: "45"
+          SINCE_YEAR: "2024"   # ubah bersama _bulk.json: parameter berbeda memulai pengambilan dari awal
+          MAX_TIER: "3"
       - name: Commit data bila berubah
         run: |
           git config user.name "data-sync"
           git config user.email "data-sync@users.noreply.github.com"
-          git add data
+          git add -f data   # -f: tetap ditambahkan walau .gitignore lama masih berisi data/
           git diff --staged --quiet || (git commit -m "Sinkronisasi data" && git push)
