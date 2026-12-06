@@ -169,6 +169,119 @@ All dates and weeks use WIB (UTC+7).
 """
 
 
+PAGES = {}
+
+
+def _block(title, scope, fn, link=None):
+    """One independent overview section: a failure inside it must not break the others."""
+    st.subheader(title)
+    st.caption(scope)
+    try:
+        fn()
+    except Exception as e:
+        st.warning(f"This section could not be built: {e}")
+    if link and link[0] in PAGES:
+        st.page_link(PAGES[link[0]], label=link[1])
+
+
+def _focus_default(matches):
+    """Tournament shown first: among those with upcoming series the most recently active one, else the most recent."""
+    stat = {}
+    for m in matches:
+        s = stat.setdefault(m.get("tournament", "Unknown"), ["", 0])
+        s[0] = max(s[0], str(m.get("date") or ""))
+        s[1] += str(m.get("winner", "")) not in ("1", "2") and str(m.get("finished", "")).lower() not in ("1", "true")
+    pool = [t for t, (d, up) in stat.items() if up] or list(stat)
+    return max(pool, key=lambda t: stat[t][0]), sorted(stat)
+
+
+@st.cache_data(show_spinner="Simulating odds…")
+def _ov_odds(_matches, key, tournament, n_sim):
+    return pm.overview_odds(_matches, tournament, n_sim=n_sim)
+
+
+def _match_center(ms):
+    up, res = pm.match_center(ms)
+    l, r = st.columns([3, 2])
+    with l:
+        st.markdown("**Upcoming series**")
+        if up.empty:
+            st.caption("No upcoming series are scheduled.")
+        else:
+            up = up.assign(Sample=up["Games (min)"].map(core.reliability)).drop(columns=["Games (min)"])
+            if not (up["Draw %"] > 0).any():
+                up = up.drop(columns="Draw %")
+            cfg = {"A wins %": st.column_config.ProgressColumn("A wins %", format="%.0f%%", min_value=0, max_value=100),
+                   "B wins %": st.column_config.NumberColumn("B wins %", format="%.0f%%"),
+                   "Draw %": st.column_config.NumberColumn("Draw %", format="%.0f%%")}
+            st.dataframe(up, hide_index=True, width="stretch", column_config=cfg)
+            st.caption("Odds come from each team's smoothed game win rate in this tournament, so early in a season they sit near 50/50. "
+                       "Sample = games played by the less-observed team. Form = last 5 series, newest on the right.")
+    with r:
+        st.markdown("**Latest results**")
+        if len(res):
+            st.dataframe(res, hide_index=True, width="stretch")
+        else:
+            st.caption("No finished series yet.")
+
+
+def _standings(matches, focus, ms):
+    key = f"{st.session_state.get('loaded_at')}|{len(matches)}|{matches[0].get('match2id')}|{matches[-1].get('match2id')}"
+    out = _ov_odds(matches, key, focus, 2000)
+    if out is None:
+        st.info("Not enough series for this tournament yet.")
+        return
+    cur, res, _ = out
+    if not pm.has_config(focus):
+        st.warning("No saved bracket configuration for this tournament, so the default brackets are used. "
+                   "Set the real brackets on the Playoff Odds page and save them to configs/.")
+    multi = cur.Group.nunique() > 1
+    odds = [c for c in res if c.endswith("(%)")]
+    t = cur.merge(res[["Group", "Team"] + odds], on=["Group", "Team"])
+    t = t[(["Group"] if multi else []) + ["Rank", "Team", "Series (W-L)", "Games (W-L)", "Diff"] + odds]
+    cfg = {c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100) for c in odds}
+    st.dataframe(t, hide_index=True, width="stretch", column_config=cfg)
+    st.caption(f"Stages: {', '.join(pm.default_stages(pm.stages_of(ms)))} · 2,000 simulations · same model as Playoff Odds "
+               "(tie-breakers, assumptions and scenarios are explained there).")
+
+
+def _series_blocks():
+    matches = st.session_state.get("matches")
+    if not matches:
+        st.info("The match center and standings need series-level data (Liquipedia source or Liquipedia JSON). Only the meta sections are shown.")
+        return
+    default, options = _focus_default(matches)
+    if st.session_state.get("focus_tournament") not in options:
+        st.session_state.pop("focus_tournament", None)
+    focus = st.selectbox("Focus tournament", options, index=options.index(default), key="focus_tournament",
+                         help="The match center and standings follow this tournament and ignore the sidebar stage and time filters.")
+    ms = [m for m in matches if m.get("tournament", "Unknown") == focus]
+    _block("Match center", f"{focus} · all stages · times in WIB", lambda: _match_center(ms), ("playoff", "Open Playoff Odds →"))
+    _block("Standings and odds", f"{focus} · regular stages", lambda: _standings(matches, focus, ms), ("playoff", "Run your own scenarios →"))
+
+
+def _meta_changes():
+    nd = st.segmented_control("Compare the last", [7, 14], default=7, format_func=lambda x: f"{x} match days", key="meta_days") or 7
+    t, info = core.meta_change(df, nd)
+    if t.empty or not info["prev_games"]:
+        st.info("Not enough history for a comparison with the previous period.")
+        return
+    st.caption(f"Latest {info['cur_games']:,} games ({info['range']}) vs the previous {info['prev_games']:,} games ({info['prev_range']}). "
+               "A change on a small sample is noise: check the Sample column.")
+    cfg = {"Presence %": pct("Presence %"), "Win %": pct("Win %"), "Δ Presence": st.column_config.NumberColumn("Δ Presence", format="%+.1f"),
+           "Δ Win %": st.column_config.NumberColumn("Δ Win %", format="%+.1f")}
+    top = t.sort_values("Presence %", ascending=False).head(10)
+    rise = t[t.Picks >= 5].nlargest(5, "Δ Presence")
+    fall = t[t["Presence % before"] >= 3].nsmallest(5, "Δ Presence")
+    c1, c2 = st.columns([3, 2])
+    c1.markdown("**Most contested heroes**")
+    c1.dataframe(top[["Hero", "Presence %", "Δ Presence", "Win %", "Δ Win %", "Picks", "Sample"]], hide_index=True, width="stretch", column_config=cfg)
+    c2.markdown("**Rising**")
+    c2.dataframe(rise[["Hero", "Presence %", "Δ Presence", "Sample"]], hide_index=True, width="stretch", column_config=cfg)
+    c2.markdown("**Falling**")
+    c2.dataframe(fall[["Hero", "Presence %", "Δ Presence", "Sample"]], hide_index=True, width="stretch", column_config=cfg)
+
+
 def overview():
     c1, c2 = st.columns([1, 5], vertical_alignment="center")
     if os.path.exists("beruangbatubata.png"):
@@ -180,7 +293,13 @@ def overview():
         st.markdown("My name is **Beruang Batu Bata**, and as a passionate fan, I've always believed there's a deeper story "
                     "hidden within the numbers of every pro match. I created this platform to be a place where we could all "
                     "become data storytellers. Let's explore the real meta together.")
-    st.subheader("Meta Snapshot")
+    _series_blocks()
+    _block("Meta changes", "Selected data (sidebar filters apply)", _meta_changes, ("hero", "Open Hero Statistics →"))
+    _meta_snapshot()
+
+
+def _meta_snapshot():
+    st.subheader("Meta snapshot")
     st.caption(f"{len(df):,} games · {df.date.min():%d %b %Y} – {df.date.max():%d %b %Y}")
     s = core.hero_stats(df)
     ok = s[s.Picks >= 10]
@@ -196,11 +315,11 @@ def overview():
     l, r = st.columns(2)
     with l.container(border=True):
         st.subheader("Top 10 presence")
-        top = s.head(10).melt("Hero", ["Pick %", "Ban %"], "Jenis", "Persen")
+        top = s.head(10).melt("Hero", ["Pick %", "Ban %"], "Type", "Percent")
         st.altair_chart(alt.Chart(top).mark_bar(cornerRadiusEnd=3).encode(
-            y=alt.Y("Hero:N", sort=list(s.head(10).Hero), title=None), x=alt.X("Persen:Q", title=None),
-            color=alt.Color("Jenis:N", scale=alt.Scale(range=["#6C8CFF", "#FF6B7A"]), legend=alt.Legend(orient="bottom")),
-            tooltip=["Hero", "Jenis", alt.Tooltip("Persen:Q", format=".1f")]).properties(height=330), width="stretch")
+            y=alt.Y("Hero:N", sort=list(s.head(10).Hero), title=None), x=alt.X("Percent:Q", title=None),
+            color=alt.Color("Type:N", scale=alt.Scale(range=["#6C8CFF", "#FF6B7A"]), legend=alt.Legend(orient="bottom")),
+            tooltip=["Hero", "Type", alt.Tooltip("Percent:Q", format=".1f")]).properties(height=330), width="stretch")
     with r.container(border=True):
         st.subheader("Weekly pick trend (top 5)")
         L = core.picks_long(df)
@@ -558,15 +677,17 @@ def playoff():
             st.warning(f"Failed to save: {e}")
 
 
-pg = st.navigation({
-    "Summary": [st.Page(overview, title="Overview", icon="📈", default=True)],
-    "Analysis": [st.Page(hero_table, title="Hero Statistics", icon="📊"),
-                 st.Page(hero_detail, title="Hero Detail", icon="🔎"),
-                 st.Page(head_to_head, title="Head-to-Head", icon="⚔️"),
-                 st.Page(synergy, title="Synergy & Counter", icon="🤝"),
-                 st.Page(playoff, title="Playoff Odds", icon="🏆")],
-    "AI": [st.Page(draft, title="Drafting Assistant", icon="🎯")],
-})
+P = {"overview": st.Page(overview, title="Overview", icon="📈", default=True),
+     "hero": st.Page(hero_table, title="Hero Statistics", icon="📊"),
+     "detail": st.Page(hero_detail, title="Hero Detail", icon="🔎"),
+     "h2h": st.Page(head_to_head, title="Head-to-Head", icon="⚔️"),
+     "synergy": st.Page(synergy, title="Synergy & Counter", icon="🤝"),
+     "playoff": st.Page(playoff, title="Playoff Odds", icon="🏆"),
+     "draft": st.Page(draft, title="Drafting Assistant", icon="🎯")}
+PAGES.update(P)
+pg = st.navigation({"Summary": [P["overview"]],
+                    "Analysis": [P[k] for k in ("hero", "detail", "h2h", "synergy", "playoff")],
+                    "AI": [P["draft"]]})
 _dq = core.data_quality(df, set(dm.HERO_PROFILES) or None)
 if _dq["incomplete"] or _dq["missing"]:
     _bits = []

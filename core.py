@@ -221,3 +221,29 @@ def trending(df, min_games, up=True, team=None, n_days=7, hero_level=False):
     t["Δ Win %"] = t["Win % now"] - t["Win % before"]
     t = t[t["Δ Win %"] > 0] if up else t[t["Δ Win %"] < 0]
     return t.sort_values("Δ Win %", ascending=not up), info
+
+
+@_cache
+def meta_change(df, n_days=7):
+    """Hero presence and win rate over the last n match days vs the n match days before. Returns (table, info)."""
+    d = df.date.dt.normalize()
+    days = sorted(d.dropna().unique())
+    cd, pdays = days[-n_days:], days[-2 * n_days:-n_days]
+    cur, prev = df[d.isin(cd)], df[d.isin(pdays)]
+    fmt = lambda ds: f"{pd.Timestamp(ds[0]):%d %b} – {pd.Timestamp(ds[-1]):%d %b %Y}" if len(ds) else "-"
+    info = {"cur_games": len(cur), "prev_games": len(prev), "range": fmt(cd), "prev_range": fmt(pdays)}
+    if cur.empty:
+        return pd.DataFrame(), info
+    t = hero_stats(cur)[["Hero", "Picks", "Bans", "Presence %", "Win %"]]
+    if prev.empty:
+        return t.assign(**{"Presence % before": float("nan"), "Win % before": float("nan"), "Δ Presence": float("nan"),
+                           "Δ Win %": float("nan"), "Sample": t.Picks.map(reliability)}), info
+    b = hero_stats(prev)[["Hero", "Presence %", "Win %"]].rename(columns={"Presence %": "Presence % before", "Win %": "Win % before"})
+    t = t.merge(b, on="Hero", how="outer")  # outer: heroes that disappeared are visible too
+    for col in ("Picks", "Bans", "Presence %", "Presence % before"):
+        t[col] = t[col].fillna(0)
+    t["Picks"] = t["Picks"].astype(int)
+    t["Sample"] = t.Picks.map(reliability)
+    t["Δ Presence"] = t["Presence %"] - t["Presence % before"]
+    t["Δ Win %"] = t["Win %"] - t["Win % before"]
+    return t, info
