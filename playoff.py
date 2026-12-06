@@ -1,6 +1,6 @@
 """Simulasi peluang playoff (Monte Carlo), tanpa UI.
 Tie-break (sama dengan versi lama): menang seri → selisih game → selisih game H2H antar tim yang seri → acak."""
-import json, math, os
+import json, math, os, re
 import numpy as np, pandas as pd
 import parsing
 
@@ -185,3 +185,101 @@ def result_table(teams, ranks, n_sim, brackets, current, final=None):
         s, e = int(b["start"]), min(int(b.get("end") or n), n)
         df[f"{b['name']} (%)"] = ranks[:, s - 1:e].sum(1) / n_sim * 100
     return df.sort_values("Avg. rank").reset_index(drop=True)
+
+
+def count_walkovers(matches):
+    """Series flagged as walkover/forfeit in the data (the `walkover` field is empty or '0' otherwise)."""
+    return sum(1 for m in matches if str(m.get("walkover") or "").strip().lower() not in ("", "0", "none", "false"))
+
+
+def stages_of(ms):
+    """{stage name: priority} for a list of raw matches."""
+    out = {}
+    for m in ms:
+        s, pr = parsing.get_stage_info(m.get("pagename"), m.get("section"))
+        out[s] = pr
+    return out
+
+
+def default_stages(info):
+    """Everything except playoff-type stages (priority 40); all stages if that leaves nothing."""
+    return [s for s, pr in info.items() if pr < 40] or list(info)
+
+
+def filter_stages(ms, stages):
+    return [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in stages]
+
+
+_GROUP = re.compile(r"^group\s+\w+$", re.I)
+
+
+def auto_groups(ms):
+    """Groups from the match `section` field ("Group A"): {group: [teams]}. Empty unless every team sits in exactly one group."""
+    where = {}
+    for m in ms:
+        sec = str(m.get("section") or "").strip()
+        o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
+        if _GROUP.match(sec) and len(o) >= 2:
+            for t in o[:2]:
+                where.setdefault(t, set()).add(sec.title())
+    if len({g for v in where.values() for g in v}) < 2 or any(len(v) != 1 for v in where.values()):
+        return {}
+    out = {}
+    for t, v in sorted(where.items()):
+        out.setdefault(next(iter(v)), []).append(t)
+    return dict(sorted(out.items()))
+
+
+def ratings(teams, played):
+    """Smoothed game win rate per team: the same strength model the simulator uses."""
+    _, W, L, GW, GL, _ = _base(teams, played)
+    return dict(zip(teams, ((GW + 3) / (GW + GL + 6)).tolist()))
+
+
+def series_odds(ra, rb, bo=3, mode="strength"):
+    """{'A': P(A wins), 'draw': P(draw), 'B': P(B wins)} for one series from the two team ratings (log5)."""
+    p = .5 if mode == "even" else ra * (1 - rb) / (ra * (1 - rb) + rb * (1 - ra))
+    rows = outcome_table(bo if bo in (1, 2, 3, 5, 7) else 3, p)
+    return {"A": sum(r[3] for r in rows if r[0][0] == "A"), "draw": sum(r[3] for r in rows if r[0] == "DRAW"),
+            "B": sum(r[3] for r in rows if r[0][0] == "B")}
+
+
+def simulate_groups(played, unplayed, full, forced, brackets, groups, n_sim, mode, show_final):
+    """Standings, final-position odds and rank heat-map data for every group. Pure function (no UI), cacheable."""
+    cur_all, res_all, heat = [], [], []
+    for g, ts in groups.items():
+        T = sorted(ts)
+        if len(T) < 2:
+            continue
+        inside = lambda m: m[0] in ts and m[1] in ts
+        P, U = [m for m in played if inside(m)], [m for m in unplayed if inside(m)]
+        cur = standings(T, P)
+        ranks = simulate(T, P, U, forced, n_sim, mode)
+        fin = None
+        if show_final:
+            f = standings(T, [m for m in full if inside(m)])
+            fin = dict(zip(f.Team, f.Rank))
+        res = result_table(T, ranks, n_sim, brackets, dict(zip(cur.Team, cur.Rank)), fin)
+        h = pd.DataFrame(ranks / n_sim * 100, index=T, columns=range(1, len(T) + 1))
+        heat.append(h.rename_axis(index="Team", columns="Rank").stack().rename("Probability %").reset_index().assign(Group=g))
+        cur.insert(0, "Group", g)
+        res.insert(0, "Group", g)
+        cur_all.append(cur)
+        res_all.append(res)
+    return pd.concat(cur_all), pd.concat(res_all), pd.concat(heat)
+
+
+def overview_odds(matches, tournament, stages=None, n_sim=2000, mode="strength", cutoff=None):
+    """Standings + odds for one tournament with the saved config (or defaults). No UI. Returns None if too little data."""
+    ms = [m for m in matches if m.get("tournament", "Unknown") == tournament]
+    ms = filter_stages(ms, stages or default_stages(stages_of(ms)))
+    teams, played, unplayed, actual, full = split_matches(ms, cutoff)
+    if len(teams) < 2:
+        return None
+    cfg = load_config(tournament)
+    groups = {"All": teams}
+    if cfg["format"] == "groups":
+        gs = cfg.get("groups") or auto_groups(ms)
+        if gs:
+            groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()}
+    return simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, cfg["brackets"], groups, n_sim, mode, False)

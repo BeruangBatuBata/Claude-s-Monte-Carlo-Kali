@@ -3,6 +3,15 @@ import itertools, math, random
 import numpy as np, pandas as pd, streamlit as st
 import parsing
 
+def _dfkey(d):
+    """Cheap cache key for a games table: avoids hashing the list columns on every call."""
+    return (d.attrs.get("key"), len(d), str(d.date.min()), str(d.date.max()), int(d.match_id.sum()))
+
+
+def _cache(f):
+    return st.cache_data(show_spinner=False, hash_funcs={pd.DataFrame: _dfkey})(f)
+
+
 SEP = "|"
 LISTS = ["blue_picks", "red_picks", "blue_bans", "red_bans"]
 COLS = ["date", "tournament", "stage", "blue", "red", "winner"] + LISTS  # winner: blue/red
@@ -41,7 +50,7 @@ def prepare(df):
     return df.reset_index(drop=True)
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def picks_long(df):
     """Satu baris per (pertandingan, sisi, hero) lengkap dengan hero lawan."""
     parts = []
@@ -89,14 +98,14 @@ def agg(L, key):
     return t
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def bans_long(df):
     parts = [pd.DataFrame({"match_id": df.match_id, "team": df[s], "hero": df[f"{s}_bans"]}).explode("hero")
              for s in ("blue", "red")]
     return pd.concat(parts, ignore_index=True).dropna(subset=["hero"])
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def hero_stats(df, team=None):
     """Tanpa tim: seluruh game. Dengan tim: pick & ban milik tim itu, dibagi jumlah game tim itu."""
     L, B, n = picks_long(df), bans_long(df), len(df)
@@ -116,7 +125,7 @@ def hero_stats(df, team=None):
     return t.reset_index(names="Hero").sort_values("Presence %", ascending=False)
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def matchups(df, hero, team=None, opp=False):
     """Win rate `hero` melawan tiap hero lawan. team+opp=False: pick tim itu; opp=True: pick LAWAN tim itu."""
     L = picks_long(df)
@@ -125,7 +134,7 @@ def matchups(df, hero, team=None, opp=False):
     return agg(L[L.hero == hero].explode("enemy"), "enemy").rename(columns={"enemy": "Opponent"})
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def counter_pairs(df, min_games, team=None, opp=False):
     L = picks_long(df)
     if team:
@@ -134,7 +143,7 @@ def counter_pairs(df, min_games, team=None, opp=False):
     return t[t.Games >= min_games]
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def pair_stats(df, min_games, team=None, focus=()):
     """Duo hero satu tim. focus: 1 hero = semua duo dengan hero itu; 2 hero = duo itu saja."""
     rows = []
@@ -187,7 +196,7 @@ def from_liquipedia(matches):
     return pd.DataFrame(rows, columns=COLS + ["stage_priority"])
 
 
-@st.cache_data(show_spinner=False)
+@_cache
 def trending(df, min_games, up=True, team=None, n_days=7, hero_level=False):
     """Bandingkan N hari bermain terakhir dengan N hari bermain sebelumnya (hari tanpa pertandingan dilewati)."""
     d = df.date.dt.normalize()

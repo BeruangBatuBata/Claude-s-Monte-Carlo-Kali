@@ -7,14 +7,27 @@
 - Global time-range filter; dates and weeks in WIB (UTC+7)
 - Small-sample warnings (Sample column, 95% Wilson CI) and incomplete-hero-data banner
 - English UI
+- Performance: cheap cache keys for the games table, explicit "Retrain" for the draft model, scenarios inside `st.form`
+- Playoff: groups auto-filled from the match `section`; walkover count shown; reusable pure functions
+  (`simulate_groups`, `overview_odds`, `ratings`, `series_odds`, stage helpers) for the overview page
 
-## Planned
-1. Performance: lighter cache keys (version key instead of hashing big tables), explicit "Retrain" button for the draft model,
-   `st.form` for playoff scenarios so the page does not rerun on every selectbox change.
-2. Playoff: auto-fill groups from the match `section` field ("Group A"); Swiss and elimination-bracket formats;
-   check that walkovers (`walkover` field) are counted correctly in standings and game difference.
-3. Data quality page: heroes/teams without profile or alias; team aliases in a config file instead of code.
-4. Hero Detail: team filter; relative "last played".
-5. Monitor repository size weekly (`"size"` from the GitHub API); if it grows > 10 MB/week, store only the fields the app uses.
-6. Decide the future of the published single-file web version (still Indonesian, much simpler than the Streamlit app).
-7. Restrict access to the Streamlit app so others cannot use the API quota.
+## Next: all-in-one Overview page (audience: people following the competitive scene)
+Principles: one focus tournament chosen at the top (default: latest live); each block states its scope; short blocks with
+"see all" links to the detail pages; blocks are independent (one failing must not break the others).
+1. Match center: upcoming series with win odds (from `series_odds`) and each team's last results
+2. Meta with change: top picks/bans/win rate vs the previous period (from `trending` logic), with Sample badges
+3. Standings + odds: from `overview_odds` for the focus tournament (needs series-level data)
+4. Hero map: presence vs win rate scatter
+5. Team form / power ranking (from `ratings`)
+6. Role meta (heroes per EXP/Jungle/Mid/Gold/Roam)
+7. Auto highlights (threshold rules; must respect the small-sample limits)
+
+## Still open
+- Walkovers: confirm against real data that standings/game difference match the league rules (check the caption count and send an example)
+- Swiss and elimination-bracket formats in Playoff Odds
+- Data quality page; team aliases in a config file instead of code
+- Hero Detail: team filter; relative "last played"; Sample column in trending tables
+- Monitor repository size weekly (`"size"` from the GitHub API); if it grows > 10 MB/week, store only the fields the app uses
+- Decide the future of the published single-file web version (still Indonesian, much simpler than the Streamlit app)
+- Restrict access to the Streamlit app so others cannot use the API quota
+- Default selection when the URL is empty (nothing is loaded automatically today)

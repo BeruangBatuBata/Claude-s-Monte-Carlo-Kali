@@ -146,6 +146,7 @@ with st.sidebar:
         if len(pick_d) == 2:
             sub = sub[(sub.date.dt.date >= pick_d[0]) & (sub.date.dt.date <= pick_d[1])]
     df = sub.reset_index(drop=True)
+    df.attrs["key"] = f"{src}|{st.session_state.get('loaded_at')}|{len(raw)}"  # cheap cache key for the games table
     st.metric("Selected games", f"{len(df):,}")
     if len(df) and pd.notna(df.date.min()):
         st.caption(f"{df.date.min():%d %b %Y} – {df.date.max():%d %b %Y} (WIB)")
@@ -331,18 +332,24 @@ def synergy():
         st.dataframe(p, hide_index=True, width="stretch", column_config=cfg)
 
 
-@st.cache_resource(show_spinner="Melatih model draft…")
+@st.cache_resource(show_spinner="Training draft model…", hash_funcs={pd.DataFrame: core._dfkey})
 def _train(d):
     return dm.train(d)
 
 
 def draft():
     st.title("Drafting Assistant")
-    try:
-        f, model, acc, best = _train(df)
-    except ValueError as e:
-        st.warning(str(e))
-        return
+    ss = st.session_state
+    c1, c2 = st.columns([4, 1], vertical_alignment="center")
+    if c2.button("Retrain", help="Train the model on the current selection") or "draft_model" not in ss:
+        try:
+            ss["draft_model"] = (core._dfkey(df), len(df), _train(df))
+        except ValueError as e:
+            st.warning(str(e))
+            return
+    trained_key, n_trained, (f, model, acc, best) = ss["draft_model"]
+    if trained_key != core._dfkey(df):
+        c1.info(f"The model was trained on {n_trained:,} games from an earlier selection. Click **Retrain** to use the current {len(df):,} games.")
     st.caption(" · ".join(f"{k}: {v:.1%}" for k, v in acc.items()) +
                f" (cross-validated; using **{best}**; 50% = random guess)")
     if acc[best] < 0.55:
@@ -387,27 +394,7 @@ def draft():
         st.dataframe(sg, hide_index=True, width="stretch", column_config={sg.columns[-1]: pct(sg.columns[-1])})
 
 
-@st.cache_data(show_spinner="Running simulation…")
-def _simulate(played, unplayed, full, forced, brackets, groups, n_sim, mode, show_final):
-    cur_all, res_all, heat = [], [], []
-    for g, ts in groups.items():
-        T = sorted(ts)
-        if len(T) < 2:
-            continue
-        inside = lambda m: m[0] in ts and m[1] in ts
-        P, U = [m for m in played if inside(m)], [m for m in unplayed if inside(m)]
-        cur = pm.standings(T, P)
-        ranks = pm.simulate(T, P, U, forced, n_sim, mode)
-        fin = None
-        if show_final:
-            f = pm.standings(T, [m for m in full if inside(m)])
-            fin = dict(zip(f.Team, f.Rank))
-        res = pm.result_table(T, ranks, n_sim, brackets, dict(zip(cur.Team, cur.Rank)), fin)
-        h = pd.DataFrame(ranks / n_sim * 100, index=T, columns=range(1, len(T) + 1))
-        heat.append(h.rename_axis(index="Team", columns="Rank").stack().rename("Probability %").reset_index().assign(Group=g))
-        cur.insert(0, "Group", g); res.insert(0, "Group", g)
-        cur_all.append(cur); res_all.append(res)
-    return pd.concat(cur_all), pd.concat(res_all), pd.concat(heat)
+_simulate = st.cache_data(show_spinner="Running simulation…")(pm.simulate_groups)
 
 
 def playoff():
@@ -419,12 +406,9 @@ def playoff():
     c1, c2 = st.columns(2)
     tour = c1.selectbox("Tournament", sorted({m.get("tournament", "Unknown") for m in matches}))
     ms = [m for m in matches if m.get("tournament", "Unknown") == tour]
-    info = {}
-    for m in ms:
-        s, p = parsing.get_stage_info(m.get("pagename"), m.get("section"))
-        info[s] = p
-    sel = c2.multiselect("Stage", sorted(info), default=[s for s, p in info.items() if p < 40] or list(info))
-    ms = [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in sel]
+    info = pm.stages_of(ms)
+    sel = c2.multiselect("Stage", sorted(info), default=pm.default_stages(info))
+    ms = pm.filter_stages(ms, sel)
     MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     dfmt = lambda d: f"{d.day} {MON[d.month - 1]}"
 
@@ -453,13 +437,16 @@ def playoff():
         st.caption(f"Time point: {pick}. {len(actual)} series that were actually played afterwards are treated as unplayed.")
     elif not unplayed:
         st.info("All series in this selection are finished, so the outcome is certain. Move the **Simulation time point** back to see mid-season odds or to change a series result.")
+    nwo = pm.count_walkovers(ms)
+    if nwo:
+        st.caption(f"{nwo} series in this selection are walkovers/forfeits. Their result counts as a series win; game difference uses the games actually played (0 if none).")
     cfg = pm.load_config(tour)
     fmts = {"single_table": "Single table", "groups": "Groups"}
     fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get,
                                default=cfg["format"] if cfg["format"] in fmts else "single_table") or "single_table"
     groups = {"All": teams}
     if fmt == "groups":
-        g0 = {t: g for g, ts in cfg["groups"].items() for t in ts}
+        g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in pm.auto_groups(ms).items() for t in ts}  # saved config, else groups detected from match sections
         ge = st.data_editor(pd.DataFrame({"Team": teams, "Group": [g0.get(t, "A") for t in teams]}), hide_index=True,
                             disabled=["Team"], key=f"grp_{tour}", width="stretch")
         groups = {}
@@ -483,26 +470,29 @@ def playoff():
     for u in unplayed:
         byweek.setdefault(wstart(u[2]), []).append(u)
     st.subheader(f"Scenarios ({len(unplayed)} series not yet played)")
-    if actual:
-        st.button("Use actual results for all these series", on_click=_use_actual, args=(unplayed,),
-                  help="Then change only the series whose result you want to test differently.")
-    for w in sorted(byweek, key=lambda x: (x is None, x)):
-        rows = byweek[w]
-        name = wlabel(w) if w in wnum else "No date"
-        vals = [st.session_state.get(fkey(a, b, dt), "Random") for a, b, dt, bo in rows]
-        chg = sum(not (v == "Random" or v.startswith("Actual result")) for v in vals)
-        with st.expander(f"{name} · {len(rows)} series" + (f" · ✏️ {chg} diatur" if chg else "")):
-            if any((a, b, dt) in actual for a, b, dt, bo in rows):
-                st.button("Use actual results for this week", key=f"ua_{tour}_{name}", on_click=_use_actual, args=(rows,))
-            cols = st.columns(3)  # kartu seri disusun 3 kolom agar tidak memanjang ke bawah
-            for i, (a, b, dt, bo) in enumerate(rows):
-                lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
-                d = parsing.to_wib(dt)
-                with cols[i % 3]:
-                    st.markdown(f"**{a}** vs **{b}**  \n:gray[{'' if pd.isna(d) else f'{dfmt(d)} {d:%H:%M} WIB'} · BO{bo}]")
-                    pk = st.selectbox("Result", [x for x, _ in lab], key=fkey(a, b, dt), label_visibility="collapsed")
-                if dict(lab)[pk] != "random":
-                    forced[(a, b, dt)] = dict(lab)[pk]
+    with st.form(f"scenarios_{tour}", border=False):
+        st.caption("Changes apply when you press **Apply scenarios**, so the page does not rerun on every selection.")
+        if actual:
+            st.form_submit_button("Use actual results for all these series", on_click=_use_actual, args=(unplayed,),
+                                  help="Then change only the series whose result you want to test differently.")
+        for w in sorted(byweek, key=lambda x: (x is None, x)):
+            rows = byweek[w]
+            name = wlabel(w) if w in wnum else "No date"
+            vals = [st.session_state.get(fkey(a, b, dt), "Random") for a, b, dt, bo in rows]
+            chg = sum(not (v == "Random" or v.startswith("Actual result")) for v in vals)
+            with st.expander(f"{name} · {len(rows)} series" + (f" · ✏️ {chg} changed" if chg else "")):
+                if any((a, b, dt) in actual for a, b, dt, bo in rows):
+                    st.form_submit_button(f"Use actual results · {name.split(' (')[0]}", on_click=_use_actual, args=(rows,))
+                cols = st.columns(3)  # series cards in 3 columns to save vertical space
+                for i, (a, b, dt, bo) in enumerate(rows):
+                    lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
+                    d = parsing.to_wib(dt)
+                    with cols[i % 3]:
+                        st.markdown(f"**{a}** vs **{b}**  \n:gray[{'' if pd.isna(d) else f'{dfmt(d)} {d:%H:%M} WIB'} · BO{bo}]")
+                        pk = st.selectbox("Result", [x for x, _ in lab], key=fkey(a, b, dt), label_visibility="collapsed")
+                    if dict(lab)[pk] != "random":
+                        forced[(a, b, dt)] = dict(lab)[pk]
+        st.form_submit_button("Apply scenarios", type="primary")
     c1, c2 = st.columns([2, 1])
     mode = {"Based on team strength": "strength", "50/50 game odds": "even"}[
         c1.segmented_control("Odds model", ["Based on team strength", "50/50 game odds"],
@@ -522,7 +512,7 @@ def playoff():
     st.dataframe(res if multi else res.drop(columns="Group"), hide_index=True, width="stretch", column_config=cfgc)
     with st.expander("ℹ️ Assumptions and limitations"):
         st.markdown("- **Tie-breakers:** series wins → game difference → head-to-head game difference among tied teams → random.\n"
-                    "- **BO2 draws (1-1)** give no series win.\n"
+                    "- **BO2 draws (1-1)** give no series win. **Walkovers** count as series wins; game difference uses games actually played.\n"
                     "- **Team strength** = smoothed game win rate with the log5 formula; early in a season it is close to 50/50.\n"
                     "- Only **single-table and group** formats are supported (no Swiss or elimination brackets).\n"
                     "- Dates and weeks use **WIB (UTC+7)**.\n"
