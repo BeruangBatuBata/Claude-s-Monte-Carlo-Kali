@@ -11,12 +11,13 @@
 - Playoff: groups auto-filled from the match `section`; walkover count shown; reusable pure functions
   (`simulate_groups`, `overview_odds`, `ratings`, `series_odds`, stage helpers) for the overview page
 
-## Next: all-in-one Overview page (audience: people following the competitive scene)
+## Overview page (audience: people following the competitive scene)
+Built: focus-tournament selector, Match center (blocks 1), Standings + odds (3), Meta changes (2). Remaining blocks below.
 Principles: one focus tournament chosen at the top (default: latest live); each block states its scope; short blocks with
 "see all" links to the detail pages; blocks are independent (one failing must not break the others).
-1. Match center: upcoming series with win odds (from `series_odds`) and each team's last results
-2. Meta with change: top picks/bans/win rate vs the previous period (from `trending` logic), with Sample badges
-3. Standings + odds: from `overview_odds` for the focus tournament (needs series-level data)
+1. DONE Match center: upcoming series with win odds (from `series_odds`) and each team's last results
+2. DONE Meta with change: top heroes, rising and falling vs the previous period, with Sample badges
+3. DONE Standings + odds: from `overview_odds` for the focus tournament (needs series-level data)
 4. Hero map: presence vs win rate scatter
 5. Team form / power ranking (from `ratings`)
 6. Role meta (heroes per EXP/Jungle/Mid/Gold/Roam)

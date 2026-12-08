@@ -62,6 +62,13 @@ def picks_long(df):
     return pd.concat(parts, ignore_index=True).dropna(subset=["hero"])
 
 
+def localize(df, tz):
+    """Games tables store UTC dates; return a copy whose dates are in the user's time zone (tz-naive)."""
+    out = df.copy()
+    out["date"] = out.date.dt.tz_localize("UTC").dt.tz_convert(tz).dt.tz_localize(None)
+    return out
+
+
 def reliability(n):
     """Sample-size label: Low < 10, Medium 10-29, High >= 30."""
     return "●●● High" if n >= 30 else "●● Medium" if n >= 10 else "● Low"
@@ -177,7 +184,7 @@ def from_liquipedia(matches):
             continue
         stype, sprio = parsing.get_stage_info(m.get("pagename"), m.get("section"))
         ts = m.get("timestamp")
-        date = parsing.to_wib(pd.to_datetime(ts, unit="s", utc=True, errors="coerce") if ts else m.get("date"))  # UTC → WIB
+        date = parsing.to_local(pd.to_datetime(ts, unit="s", utc=True, errors="coerce") if ts else m.get("date"), "UTC")  # stored in UTC; the app converts to the user's time zone
         for g in m.get("match2games", []):
             w, go, ex = str(g.get("winner", "")), g.get("opponents") or [], g.get("extradata") or {}
             if w not in ("1", "2") or len(go) < 2:

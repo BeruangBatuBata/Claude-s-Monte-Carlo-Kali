@@ -1,4 +1,4 @@
-import json, os
+import json, os, zoneinfo
 import altair as alt, pandas as pd, streamlit as st
 import core, loader
 import draft as dm
@@ -21,6 +21,14 @@ if os.path.exists("beruangbatubata.png"):
     st.logo("beruangbatubata.png")
 st.markdown("<style>.block-container{padding-top:2rem;max-width:1300px}"
             "footer{visibility:hidden}</style>", unsafe_allow_html=True)
+
+
+def _browser_tz():
+    """Browser time zone (IANA name); falls back to WIB if the browser does not report one."""
+    try:
+        return st.context.timezone or "Asia/Jakarta"
+    except Exception:
+        return "Asia/Jakarta"
 
 
 @st.cache_data
@@ -57,8 +65,8 @@ with st.sidebar:
         if src == "Liquipedia":
             with st.expander("Tournament list"):
                 _bs = loader._read_json(loader.BULK_FILE) or {}  # bawaan mengikuti parameter sinkronisasi (data/_bulk.json)
-                since = st.number_input("Sejak tahun", 2018, 2035, int(_bs.get("since", 2024)), key="since")
-                tier = st.slider("Tier maksimum", 1, 5, int(_bs.get("tier", 3)), key="tier")
+                since = st.number_input("Since year", 2018, 2035, int(_bs.get("since", 2024)), key="since")
+                tier = st.slider("Max tier", 1, 5, int(_bs.get("tier", 3)), key="tier")
                 if _bs and (int(since), int(tier)) != (_bs.get("since"), _bs.get("tier")):
                     st.caption(f"⚠️ Sync uses since {_bs.get('since')} and tier ≤ {_bs.get('tier')}. The list here may differ from the stored data.")
                 b1, b2 = st.columns(2)
@@ -135,21 +143,27 @@ with st.sidebar:
               if "stage_priority" in raw else sorted(raw.stage.unique()))
     sel_t = st.multiselect("Tournament", tours, default=tours)
     sel_s = st.pills("Stage", stages, selection_mode="multi", default=stages)
+    _zones = ["Browser (auto)"] + sorted(zoneinfo.available_timezones())
+    _tzc = st.selectbox("Time zone", _zones, key="tz_choice",
+                        help="All dates, days, weeks and match times are shown in this time zone. 'Browser (auto)' uses your browser's.")
+    TZ = _browser_tz() if _tzc == "Browser (auto)" else _tzc
+    TZL = parsing.tz_label(TZ)
+    raw_l = core.localize(raw, TZ)
     rng = st.selectbox("Time range", ["All data", "Last 4 weeks", "Last 8 weeks", "Last 12 weeks", "Custom"],
-                       help="Relative to the latest match in the selected data. Dates and weeks use WIB (UTC+7).")
-    sub = raw[raw.tournament.isin(sel_t) & raw.stage.isin(sel_s or [])]
+                       help=f"Relative to the latest match in the selected data. Dates and weeks use {TZL}.")
+    sub = raw_l[raw_l.tournament.isin(sel_t) & raw_l.stage.isin(sel_s or [])]
     if len(sub) and rng.startswith("Last"):
         sub = sub[sub.date > sub.date.max() - pd.Timedelta(weeks=int(rng.split()[1]))]
     elif len(sub) and rng == "Custom":
         lo, hi = sub.date.min().date(), sub.date.max().date()
-        pick_d = st.date_input("Dates (WIB)", (lo, hi), min_value=lo, max_value=hi)
+        pick_d = st.date_input(f"Dates ({TZ})", (lo, hi), min_value=lo, max_value=hi)
         if len(pick_d) == 2:
             sub = sub[(sub.date.dt.date >= pick_d[0]) & (sub.date.dt.date <= pick_d[1])]
     df = sub.reset_index(drop=True)
-    df.attrs["key"] = f"{src}|{st.session_state.get('loaded_at')}|{len(raw)}"  # cheap cache key for the games table
+    df.attrs["key"] = f"{src}|{st.session_state.get('loaded_at')}|{len(raw)}|{TZ}"  # cheap cache key for the games table
     st.metric("Selected games", f"{len(df):,}")
     if len(df) and pd.notna(df.date.min()):
-        st.caption(f"{df.date.min():%d %b %Y} – {df.date.max():%d %b %Y} (WIB)")
+        st.caption(f"{df.date.min():%d %b %Y} – {df.date.max():%d %b %Y} ({TZL})")
 if df.empty:
     st.warning("No data for these filters. Change the tournament/stage in the sidebar.")
     st.stop()
@@ -165,7 +179,7 @@ GUIDE = """
 
 **4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions. The model is trained automatically on the selected data.
 
-All dates and weeks use WIB (UTC+7).
+Dates and times use the time zone chosen in the sidebar (your browser's by default).
 """
 
 
@@ -196,12 +210,12 @@ def _focus_default(matches):
 
 
 @st.cache_data(show_spinner="Simulating odds…")
-def _ov_odds(_matches, key, tournament, n_sim):
-    return pm.overview_odds(_matches, tournament, n_sim=n_sim)
+def _ov_odds(_matches, key, tournament, n_sim, tz):
+    return pm.overview_tables(_matches, tournament, n_sim=n_sim, tz=tz)
 
 
 def _match_center(ms):
-    up, res = pm.match_center(ms)
+    up, res = pm.match_center(ms, tz=TZ)
     l, r = st.columns([3, 2])
     with l:
         st.markdown("**Upcoming series**")
@@ -227,23 +241,37 @@ def _match_center(ms):
 
 def _standings(matches, focus, ms):
     key = f"{st.session_state.get('loaded_at')}|{len(matches)}|{matches[0].get('match2id')}|{matches[-1].get('match2id')}"
-    out = _ov_odds(matches, key, focus, 2000)
-    if out is None:
+    stages = _ov_odds(matches, key, focus, 2000, TZ)
+    if not stages:
         st.info("Not enough series for this tournament yet.")
         return
-    cur, res, _ = out
-    if not pm.has_config(focus):
-        st.warning("No saved bracket configuration for this tournament, so the default brackets are used. "
-                   "Set the real brackets on the Playoff Odds page and save them to configs/.")
-    multi = cur.Group.nunique() > 1
-    odds = [c for c in res if c.endswith("(%)")]
-    t = cur.merge(res[["Group", "Team"] + odds], on=["Group", "Team"])
-    t = t[(["Group"] if multi else []) + ["Rank", "Team", "Series (W-L)", "Games (W-L)", "Diff"] + odds]
-    cfg = {c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100) for c in odds}
-    st.dataframe(t, hide_index=True, width="stretch", column_config=cfg)
-    st.caption(f"Stages: {', '.join(pm.default_stages(pm.stages_of(ms)))} · 2,000 simulations · same model as Playoff Odds "
-               "(tie-breakers, assumptions and scenarios are explained there).")
 
+    def show(td):
+        cur, res = td["cur"], td["res"]
+        odds = [c for c in res if c.endswith("(%)")]
+        extra = odds or ["Avg. rank", "Best", "Worst"]
+        t = cur.merge(res[["Group", "Team"] + extra], on=["Group", "Team"])
+        cfg = {c: st.column_config.ProgressColumn(c, format="%.0f%%", min_value=0, max_value=100) for c in odds}
+        cfg["Avg. rank"] = st.column_config.NumberColumn("Avg. rank", format="%.1f")
+        groups = list(dict.fromkeys(t.Group))
+        for g in groups:  # one separate table per group
+            if len(groups) > 1:
+                st.markdown(f"**{g}**")
+            st.dataframe(t[t.Group == g][["Rank", "Team", "Series (W-L)", "Games (W-L)", "Diff"] + extra], hide_index=True,
+                         width="stretch", column_config=cfg)
+        if td["source"] == "none":
+            st.caption("Brackets are not set, so only rank ranges are shown. Set them on the Playoff Odds page to see bracket odds.")
+        elif td["source"] != "saved configuration":
+            st.caption(f"Brackets {td['source']}. Verify them on the Playoff Odds page.")
+        if td["finished"]:
+            st.caption("All series in this stage are finished: the standings are final.")
+    if len(stages) == 1:
+        show(stages[0])
+    else:  # several regular stages: one tab (and table) per stage
+        for tab, td in zip(st.tabs([d["stage"] for d in stages]), stages):
+            with tab:
+                show(td)
+    st.caption("2,000 simulations · same model as Playoff Odds (tie-breakers, assumptions and scenarios are explained there).")
 
 def _series_blocks():
     matches = st.session_state.get("matches")
@@ -256,7 +284,7 @@ def _series_blocks():
     focus = st.selectbox("Focus tournament", options, index=options.index(default), key="focus_tournament",
                          help="The match center and standings follow this tournament and ignore the sidebar stage and time filters.")
     ms = [m for m in matches if m.get("tournament", "Unknown") == focus]
-    _block("Match center", f"{focus} · all stages · times in WIB", lambda: _match_center(ms), ("playoff", "Open Playoff Odds →"))
+    _block("Match center", f"{focus} · all stages · times in {TZL}", lambda: _match_center(ms), ("playoff", "Open Playoff Odds →"))
     _block("Standings and odds", f"{focus} · regular stages", lambda: _standings(matches, focus, ms), ("playoff", "Run your own scenarios →"))
 
 
@@ -321,12 +349,14 @@ def _meta_snapshot():
             color=alt.Color("Type:N", scale=alt.Scale(range=["#6C8CFF", "#FF6B7A"]), legend=alt.Legend(orient="bottom")),
             tooltip=["Hero", "Type", alt.Tooltip("Percent:Q", format=".1f")]).properties(height=330), width="stretch")
     with r.container(border=True):
-        st.subheader("Weekly pick trend (top 5)")
-        L = core.picks_long(df)
-        w = L[L.hero.isin(s.head(5).Hero)].assign(Week=lambda x: x.date.dt.to_period("W").dt.start_time) \
-            .groupby(["Week", "hero"]).size().reset_index(name="Pick")
+        top5 = core.picks_long(df)
+        top5 = top5[top5.hero.isin(s.head(5).Hero)]
+        unit = "W" if top5.date.dt.to_period("W").nunique() >= 4 else "D"  # not enough weeks of data -> per day
+        st.subheader(f"{'Weekly' if unit == 'W' else 'Daily'} pick trend (top 5)")
+        per = top5.date.dt.to_period("W").dt.start_time if unit == "W" else top5.date.dt.normalize()
+        w = top5.assign(Period=per).groupby(["Period", "hero"]).size().reset_index(name="Pick")
         st.altair_chart(alt.Chart(w).mark_line(point=True).encode(
-            x=alt.X("Week:T", title=None), y=alt.Y("Pick:Q", title=None),
+            x=alt.X("Period:T", title=None, axis=alt.Axis(format="%d %b", labelAngle=0)), y=alt.Y("Pick:Q", title=None),
             color=alt.Color("hero:N", legend=alt.Legend(orient="bottom", title=None))).properties(height=330), width="stretch")
 
 
@@ -525,30 +555,38 @@ def playoff():
     c1, c2 = st.columns(2)
     tour = c1.selectbox("Tournament", sorted({m.get("tournament", "Unknown") for m in matches}))
     ms = [m for m in matches if m.get("tournament", "Unknown") == tour]
+    ms_t = ms
     info = pm.stages_of(ms)
     sel = c2.multiselect("Stage", sorted(info), default=pm.default_stages(info))
     ms = pm.filter_stages(ms, sel)
     MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     dfmt = lambda d: f"{d.day} {MON[d.month - 1]}"
+    gran = st.segmented_control("Time point unit", ["Auto", "Match days", "Weeks"], default="Auto", key="po_gran",
+                                help="Auto uses weeks for long tournaments (4+ weeks) and match days for short ones.")
+    _dts = [d for d in (parsing.to_local(m.get("date"), TZ) for m in ms) if pd.notna(d)]
+    _nweeks = len({d.normalize() - pd.Timedelta(days=d.weekday()) for d in _dts})
+    unit = {"Weeks": "W", "Match days": "D"}.get(gran) or ("W" if _nweeks >= 4 else "D")
 
-    def wstart(s):  # Monday of the week (WIB) that the series date falls in
-        d = parsing.to_wib(s)
+    def pstart(s):  # start of the match day, or Monday of the week, that the series date falls in (user's time zone)
+        d = parsing.to_local(s, TZ)
         if pd.isna(d):
             return None
         d = d.normalize()
-        return d - pd.Timedelta(days=d.weekday())
-    weeks = sorted({w for w in (wstart(m.get("date")) for m in ms) if w is not None})
-    wnum = {w: i + 1 for i, w in enumerate(weeks)}
-    wlabel = lambda w: f"Week {wnum[w]} ({dfmt(w)} – {dfmt(w + pd.Timedelta(days=6))})"
+        return d - pd.Timedelta(days=d.weekday()) if unit == "W" else d
+    periods = sorted({p for p in (pstart(m.get("date")) for m in ms) if p is not None})
+    pnum = {p: i + 1 for i, p in enumerate(periods)}
+    plabel = ((lambda p: f"Week {pnum[p]} ({dfmt(p)} – {dfmt(p + pd.Timedelta(days=6))})") if unit == "W"
+              else (lambda p: f"Day {pnum[p]} ({p:%a} {dfmt(p)})"))
+    pend = pd.Timedelta(days=6, hours=23, minutes=59) if unit == "W" else pd.Timedelta(hours=23, minutes=59)
     cut, pick = None, None
-    if len(weeks) > 1:
-        opts = ["Season start"] + [f"End of {wlabel(w)}" for w in weeks]
+    if len(periods) > 1:
+        opts = ["Season start"] + [f"End of {plabel(p)}" for p in periods]
         pick = st.select_slider("Simulation time point", opts, value=opts[-1],
-                                help="League state at the end of the selected week (WIB). Matches after this point are treated as unplayed, so you can change their results in the scenarios section.")
+                                help=f"League state at the end of the selected {'week' if unit == 'W' else 'match day'} ({TZL}). "
+                                     "Matches after this point are treated as unplayed, so you can change their results in the scenarios section.")
         if pick != opts[-1]:
-            cut = (pd.Timestamp("1970-01-01") if pick == "Season start"
-                   else weeks[opts.index(pick) - 1] + pd.Timedelta(days=6, hours=23, minutes=59))
-    teams, played, unplayed, actual, full = pm.split_matches(ms, cut)
+            cut = pd.Timestamp("1970-01-01") if pick == "Season start" else periods[opts.index(pick) - 1] + pend
+    teams, played, unplayed, actual, full = pm.split_matches(ms, cut, TZ)
     if len(teams) < 2:
         st.warning("No matches for this selection.")
         return
@@ -561,8 +599,11 @@ def playoff():
         st.caption(f"{nwo} series in this selection are walkovers/forfeits. Their result counts as a series win; game difference uses the games actually played (0 if none).")
     cfg = pm.load_config(tour)
     fmts = {"single_table": "Single table", "groups": "Groups"}
-    fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get,
-                               default=cfg["format"] if cfg["format"] in fmts else "single_table") or "single_table"
+    saved, auto_g = pm.has_config(tour), pm.auto_groups(ms)
+    fmt_default = cfg["format"] if saved and cfg["format"] in fmts else ("groups" if auto_g else "single_table")
+    fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get, default=fmt_default) or "single_table"
+    if auto_g and not saved:
+        st.caption("Groups were detected automatically from the match data (section field).")
     groups = {"All": teams}
     if fmt == "groups":
         g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in pm.auto_groups(ms).items() for t in ts}  # saved config, else groups detected from match sections
@@ -571,8 +612,14 @@ def playoff():
         groups = {}
         for t, g in zip(ge.Team, ge.Group):
             groups.setdefault(str(g), []).append(t)
+    br0 = cfg["brackets"]
+    if not saved and len(sel) == 1:
+        _inf = pm.infer_brackets(ms_t, sel[0], groups if fmt == "groups" else None)
+        if _inf:
+            br0 = _inf
+            st.caption("Brackets were inferred from the teams that reached later stages. Edit them if the league rules differ.")
     st.caption("Bracket: the rank (within the group if the format is Groups) decides each team's fate. Leave 'end' empty to run to the last rank.")
-    be = st.data_editor(pd.DataFrame(cfg["brackets"]), num_rows="dynamic", key=f"br_{tour}", width="stretch",
+    be = st.data_editor(pd.DataFrame(br0), num_rows="dynamic", key=f"br_{tour}", width="stretch",
                         column_config={"start": st.column_config.NumberColumn("start", min_value=1, step=1),
                                        "end": st.column_config.NumberColumn("end", min_value=1, step=1),
                                        "name": st.column_config.TextColumn("name")})
@@ -585,33 +632,36 @@ def playoff():
         for a, b, dt, bo in rows:
             if (a, b, dt) in actual:
                 st.session_state[fkey(a, b, dt)] = pm.actual_label(a, b, actual[(a, b, dt)])
-    byweek = {}
-    for u in unplayed:
-        byweek.setdefault(wstart(u[2]), []).append(u)
-    st.subheader(f"Scenarios ({len(unplayed)} series not yet played)")
-    with st.form(f"scenarios_{tour}", border=False):
-        st.caption("Changes apply when you press **Apply scenarios**, so the page does not rerun on every selection.")
-        if actual:
-            st.form_submit_button("Use actual results for all these series", on_click=_use_actual, args=(unplayed,),
-                                  help="Then change only the series whose result you want to test differently.")
-        for w in sorted(byweek, key=lambda x: (x is None, x)):
-            rows = byweek[w]
-            name = wlabel(w) if w in wnum else "No date"
-            vals = [st.session_state.get(fkey(a, b, dt), "Random") for a, b, dt, bo in rows]
-            chg = sum(not (v == "Random" or v.startswith("Actual result")) for v in vals)
-            with st.expander(f"{name} · {len(rows)} series" + (f" · ✏️ {chg} changed" if chg else "")):
-                if any((a, b, dt) in actual for a, b, dt, bo in rows):
-                    st.form_submit_button(f"Use actual results · {name.split(' (')[0]}", on_click=_use_actual, args=(rows,))
-                cols = st.columns(3)  # series cards in 3 columns to save vertical space
-                for i, (a, b, dt, bo) in enumerate(rows):
-                    lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
-                    d = parsing.to_wib(dt)
-                    with cols[i % 3]:
-                        st.markdown(f"**{a}** vs **{b}**  \n:gray[{'' if pd.isna(d) else f'{dfmt(d)} {d:%H:%M} WIB'} · BO{bo}]")
-                        pk = st.selectbox("Result", [x for x, _ in lab], key=fkey(a, b, dt), label_visibility="collapsed")
-                    if dict(lab)[pk] != "random":
-                        forced[(a, b, dt)] = dict(lab)[pk]
-        st.form_submit_button("Apply scenarios", type="primary")
+    if unplayed:
+        byweek = {}
+        for u in unplayed:
+            byweek.setdefault(pstart(u[2]), []).append(u)
+        st.subheader(f"Scenarios ({len(unplayed)} series not yet played)")
+        with st.form(f"scenarios_{tour}", border=False):
+            st.caption(f"Changes apply when you press **Apply scenarios**, so the page does not rerun on every selection. Times in {TZL}.")
+            if actual:
+                st.form_submit_button("Use actual results for all these series", on_click=_use_actual, args=(unplayed,),
+                                      help="Then change only the series whose result you want to test differently.")
+            for w in sorted(byweek, key=lambda x: (x is None, x)):
+                rows = byweek[w]
+                name = plabel(w) if w in pnum else "No date"
+                vals = [st.session_state.get(fkey(a, b, dt), "Random") for a, b, dt, bo in rows]
+                chg = sum(not (v == "Random" or v.startswith("Actual result")) for v in vals)
+                with st.expander(f"{name} · {len(rows)} series" + (f" · ✏️ {chg} changed" if chg else "")):
+                    if any((a, b, dt) in actual for a, b, dt, bo in rows):
+                        st.form_submit_button(f"Use actual results · {name.split(' (')[0]}", on_click=_use_actual, args=(rows,))
+                    cols = st.columns(3)  # series cards in 3 columns to save vertical space
+                    for i, (a, b, dt, bo) in enumerate(rows):
+                        lab = pm.outcome_labels(a, b, bo, actual.get((a, b, dt)))
+                        d = parsing.to_local(dt, TZ)
+                        with cols[i % 3]:
+                            st.markdown(f"**{a}** vs **{b}**  \n:gray[{'' if pd.isna(d) else f'{dfmt(d)} {d:%H:%M}'} · BO{bo}]")
+                            pk = st.selectbox("Result", [x for x, _ in lab], key=fkey(a, b, dt), label_visibility="collapsed")
+                        if dict(lab)[pk] != "random":
+                            forced[(a, b, dt)] = dict(lab)[pk]
+            st.form_submit_button("Apply scenarios", type="primary")
+    else:
+        st.caption("No unplayed series at this time point, so there are no scenarios to set. Move the simulation time point back to test what-ifs.")
     c1, c2 = st.columns([2, 1])
     mode = {"Based on team strength": "strength", "50/50 game odds": "even"}[
         c1.segmented_control("Odds model", ["Based on team strength", "50/50 game odds"],
@@ -634,7 +684,7 @@ def playoff():
                     "- **BO2 draws (1-1)** give no series win. **Walkovers** count as series wins; game difference uses games actually played.\n"
                     "- **Team strength** = smoothed game win rate with the log5 formula; early in a season it is close to 50/50.\n"
                     "- Only **single-table and group** formats are supported (no Swiss or elimination brackets).\n"
-                    "- Dates and weeks use **WIB (UTC+7)**.\n"
+                    f"- Dates, days and weeks use your selected time zone (**{TZL}**).\n"
                     "- Results are estimates, not predictions.")
     t1, t2 = st.tabs(["Odds per bracket", "Rank distribution"])
     order = list(res.Team)
@@ -663,7 +713,7 @@ def playoff():
         st.altair_chart((rect + text).properties(height=max(200, 32 * len(order))), width="stretch")
         st.caption("Numbers = probability (%) that the team finishes at that rank. Blank = below 1%.")
     cfg_json = json.dumps({"format": fmt, "groups": {g: ts for g, ts in groups.items()} if fmt == "groups" else {},
-                           "brackets": brackets}, indent=2, ensure_ascii=False)
+                           "brackets": brackets, "stages": sel}, indent=2, ensure_ascii=False)
     fname = f"{tour.replace(' ', '_')}.json"
     d1, d2 = st.columns(2)
     d1.download_button("⬇️ Download config", cfg_json, fname, "application/json", width="stretch")

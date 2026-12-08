@@ -39,3 +39,32 @@ def to_wib(x):
     import pandas as pd
     t = pd.to_datetime(x, errors="coerce", utc=True)
     return t if pd.isna(t) else t.tz_convert(timezone(timedelta(hours=7))).tz_localize(None)
+
+
+def to_local(x, tz):
+    """Ubah waktu (string, epoch, atau Timestamp; UTC bila naive) ke zona `tz` (nama IANA atau 'UTC'). Hasil tz-naive, NaT bila tidak valid."""
+    import pandas as pd
+    from zoneinfo import ZoneInfo
+    t = pd.to_datetime(x, errors="coerce", utc=True)
+    if pd.isna(t):
+        return pd.NaT
+    try:
+        zone = ZoneInfo(tz) if tz else WIB
+    except Exception:
+        zone = WIB
+    return t.tz_convert(zone).tz_localize(None)
+
+
+def tz_label(tz):
+    """Label singkat zona untuk tampilan, mis. 'WIB' atau 'Asia/Tokyo (UTC+09:00)'."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        off = datetime.now(ZoneInfo(tz)).utcoffset()
+    except Exception:
+        return tz or "WIB"
+    if tz == "Asia/Jakarta":
+        return "WIB"
+    mins = int(off.total_seconds() // 60)
+    sign = "+" if mins >= 0 else "-"
+    return f"{tz} (UTC{sign}{abs(mins)//60:02d}:{abs(mins)%60:02d})"
