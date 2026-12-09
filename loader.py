@@ -137,11 +137,11 @@ def _region(r):
     return reg.title() if reg else "Other"
 
 
-def _probe(params):
+def _probe(params, endpoint="match"):
     """Satu permintaan uji kecil; kembalikan ringkasan (status, waktu, ukuran, jumlah, parent)."""
     t0 = time.time()
     try:
-        r = requests.get(f"{BASE}/match", headers=_headers(), timeout=60, params={"wiki": WIKI, **params})
+        r = requests.get(f"{BASE}/{endpoint}", headers=_headers(), timeout=60, params={"wiki": WIKI, **params})
         try:
             body = r.json()
         except ValueError:
@@ -152,6 +152,9 @@ def _probe(params):
         if res:
             out["KB_per_match"] = round(len(r.content) / 1024 / len(res), 1)
             out["parent"] = sorted({str(m.get("parent")) for m in res})[:6]
+            if endpoint != "match":
+                out["fields"] = sorted(res[0])
+                out["sample"] = res[:2]
         elif isinstance(body, dict):
             out["response"] = {k: v for k, v in body.items() if k != "result"}
         return out
@@ -169,6 +172,13 @@ def diagnose_bulk(since_year, max_tier):
             "2_deep_offset": _probe({"limit": 5, "offset": 1000, "conditions": c2, "order": "date desc"}),
             "3_OR_two_parents": _probe({"limit": 20, "conditions": "[[parent::MSC/2026]] OR [[parent::MPL/Indonesia/Season_17]]",
                                       "order": "date desc"})}
+
+
+def diagnose_standings(path):
+    """Does the API expose standings (advancement status per rank) for this tournament page? 3 small requests."""
+    return {"standingstable_by_parent": _probe({"limit": 2, "conditions": f"[[parent::{path}]]"}, "standingstable"),
+            "standingsentry_by_parent": _probe({"limit": 6, "conditions": f"[[parent::{path}]]"}, "standingsentry"),
+            "standingsentry_by_pagename": _probe({"limit": 6, "conditions": f"[[pagename::{path}]]"}, "standingsentry")}
 
 
 def diagnose_matches(path):

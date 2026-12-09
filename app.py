@@ -75,6 +75,7 @@ with st.sidebar:
                 diag = b2.button("Test API", width="stretch", help="Show a sample response from the tournament endpoint")
                 mpath = st.text_input("Path for match test", value="MSC/2026", help="Sample matches for one page")
                 mdiag = st.button("Test API (match)", width="stretch")
+                sdiag = st.button("Test API (standings)", width="stretch", help="Does the API expose standings and advancement status? (3 requests)")
                 bdiag = st.button("Test API (bulk)", width="stretch", help="Test fetching many tournaments at once (3 requests)")
             REG, reg_err = loader.get_registry(ALL_TOURNAMENTS, int(since), int(tier))
             if reg_err:
@@ -83,6 +84,8 @@ with st.sidebar:
                 st.json(loader.diagnose(int(since), int(tier)))
             if mdiag:
                 st.json(loader.diagnose_matches(mpath))
+            if sdiag:
+                st.json(loader.diagnose_standings(mpath))
             if bdiag:
                 st.json(loader.diagnose_bulk(int(since), int(tier)))
             with st.expander("Detected paths"):

@@ -326,3 +326,67 @@ def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC"):
         cur, res, _ = simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, brackets, groups, n_sim, mode, False)
         out.append({"stage": stage, "groups": gs, "cur": cur, "res": res, "brackets": brackets, "source": source, "finished": not unplayed})
     return out
+
+
+def has_config(tournament):
+    """True if a saved bracket configuration exists for this tournament (otherwise the defaults are used)."""
+    return os.path.exists(os.path.join("configs", f"{tournament.replace(' ', '_')}.json"))
+
+
+def team_games(teams, played):
+    """Total games played per team (how much evidence the rating is based on)."""
+    _, W, L, GW, GL, _ = _base(teams, played)
+    return dict(zip(teams, (GW + GL).tolist()))
+
+
+def _finished_series(ms, tz="UTC"):
+    """[(WIB time, team A, team B, games A, games B, winner 1/2, stage)] for finished series, oldest first."""
+    out = []
+    for m in ms:
+        o = [parsing.normalize_team(x.get("name")) for x in m.get("match2opponents", [])]
+        w = str(m.get("winner", ""))
+        if len(o) < 2 or not o[0] or not o[1] or w not in ("1", "2"):
+            continue
+        s = [0, 0]
+        for g in m.get("match2games", []):
+            gw = str(g.get("winner"))
+            if gw in ("1", "2"):
+                s[int(gw) - 1] += 1
+        stage = parsing.get_stage_info(m.get("pagename"), m.get("section"))[0]
+        out.append((parsing.to_local(m.get("date"), tz), o[0], o[1], s[0], s[1], int(w), stage))
+    out.sort(key=lambda r: r[0] if pd.notna(r[0]) else pd.Timestamp.min)
+    return out
+
+
+def recent_form(ms, n=5, tz="UTC"):
+    """{team: '🟩🟥🟩…'} for the last n finished series, oldest on the left."""
+    res = {}
+    for _, a, b, _, _, w, _ in _finished_series(ms, tz):
+        res.setdefault(a, []).append("🟩" if w == 1 else "🟥")
+        res.setdefault(b, []).append("🟩" if w == 2 else "🟥")
+    return {t: "".join(v[-n:]) for t, v in res.items()}
+
+
+def recent_results(ms, n=8, tz="UTC"):
+    rows = [{"When": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Score": f"{sa}–{sb}", "Team B": b, "Stage": stg}
+            for t, a, b, sa, sb, w, stg in reversed(_finished_series(ms, tz))][:n]
+    return pd.DataFrame(rows, columns=["When", "Team A", "Score", "Team B", "Stage"])
+
+
+def match_center(ms, n_up=8, n_res=8, now=None, tz="UTC"):
+    """(upcoming series with win odds, latest results) from one tournament's raw matches. Stale schedule entries are skipped."""
+    teams, played, unplayed, _, _ = split_matches(ms)
+    rt, gp, form = ratings(teams, played), team_games(teams, played), recent_form(ms, 5, tz)
+    now = now if now is not None else parsing.to_local(pd.Timestamp.now("UTC"), tz)
+    rows = []
+    for a, b, dt, bo in unplayed:
+        t = parsing.to_local(dt, tz)
+        if pd.notna(t) and t < now - pd.Timedelta(days=1):
+            continue
+        o = series_odds(rt[a], rt[b], bo)
+        rows.append({"_t": t, "When": "TBA" if pd.isna(t) else f"{t:%a %d %b %H:%M}", "Team A": a, "Team B": b, "BO": bo,
+                     "A wins %": o["A"] * 100, "Draw %": o["draw"] * 100, "B wins %": o["B"] * 100,
+                     "Form A": form.get(a, ""), "Form B": form.get(b, ""), "Games (min)": min(gp[a], gp[b])})
+    rows.sort(key=lambda r: r["_t"] if pd.notna(r["_t"]) else pd.Timestamp.max)
+    cols = ["When", "Team A", "Team B", "BO", "A wins %", "Draw %", "B wins %", "Form A", "Form B", "Games (min)"]
+    return pd.DataFrame([{k: v for k, v in r.items() if k != "_t"} for r in rows[:n_up]], columns=cols), recent_results(ms, n_res, tz)

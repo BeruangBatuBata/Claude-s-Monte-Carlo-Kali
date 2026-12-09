@@ -7,6 +7,10 @@
 - Global time-range filter; dates and weeks in WIB (UTC+7)
 - Small-sample warnings (Sample column, 95% Wilson CI) and incomplete-hero-data banner
 - English UI
+- Time zone selector (browser time zone by default); data stored in UTC
+- Playoff Odds: time-point unit adapts (match days for short tournaments, weeks for long ones); scenarios hidden when nothing is left to play
+- Standings split into one table per group and one tab per regular stage; brackets inferred from the teams that reached later stages
+- Pick-trend chart adapts (daily when there are fewer than 4 weeks of data)
 - Performance: cheap cache keys for the games table, explicit "Retrain" for the draft model, scenarios inside `st.form`
 - Playoff: groups auto-filled from the match `section`; walkover count shown; reusable pure functions
   (`simulate_groups`, `overview_odds`, `ratings`, `series_odds`, stage helpers) for the overview page
@@ -24,6 +28,7 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 7. Auto highlights (threshold rules; must respect the small-sample limits)
 
 ## Still open
+- Automatic tournament format/brackets from the API: run **Test API (standings)** on a tournament page and send the output (or the docs); until then brackets come from a saved config or are inferred from later stages
 - Walkovers: confirm against real data that standings/game difference match the league rules (check the caption count and send an example)
 - Swiss and elimination-bracket formats in Playoff Odds
 - Data quality page; team aliases in a config file instead of code
