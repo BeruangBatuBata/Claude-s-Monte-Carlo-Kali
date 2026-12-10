@@ -9,6 +9,7 @@
 - English UI
 - Time zone selector (browser time zone by default); data stored in UTC
 - Playoff Odds: time-point unit adapts (match days for short tournaments, weeks for long ones); scenarios hidden when nothing is left to play
+- Groups, advancement brackets and tie-breakers read from the Liquipedia standings API (cached; synced hourly within quota)
 - Standings split into one table per group and one tab per regular stage; brackets inferred from the teams that reached later stages
 - Pick-trend chart adapts (daily when there are fewer than 4 weeks of data)
 - Performance: cheap cache keys for the games table, explicit "Retrain" for the draft model, scenarios inside `st.form`
@@ -28,7 +29,9 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 7. Auto highlights (threshold rules; must respect the small-sample limits)
 
 ## Still open
-- Automatic tournament format/brackets from the API: run **Test API (standings)** on a tournament page and send the output (or the docs); until then brackets come from a saved config or are inferred from later stages
+- Use the league's own points rule (e.g. 3 per match win) and tie-break order in the simulator; today they are only displayed (simulator: series wins → game difference → head-to-head → random)
+- Standings are fetched for the event's root page only; qualifier pages that are separate tournaments have no standings yet
+- Standings snapshots add to repository size (small, trimmed); watch it together with the match data
 - Walkovers: confirm against real data that standings/game difference match the league rules (check the caption count and send an example)
 - Swiss and elimination-bracket formats in Playoff Odds
 - Data quality page; team aliases in a config file instead of code

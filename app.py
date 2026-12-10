@@ -213,8 +213,8 @@ def _focus_default(matches):
 
 
 @st.cache_data(show_spinner="Simulating odds…")
-def _ov_odds(_matches, key, tournament, n_sim, tz):
-    return pm.overview_tables(_matches, tournament, n_sim=n_sim, tz=tz)
+def _ov_odds(_matches, key, tournament, n_sim, tz, _std, std_key):
+    return pm.overview_tables(_matches, tournament, n_sim=n_sim, tz=tz, standings=_std)
 
 
 def _match_center(ms):
@@ -244,7 +244,13 @@ def _match_center(ms):
 
 def _standings(matches, focus, ms):
     key = f"{st.session_state.get('loaded_at')}|{len(matches)}|{matches[0].get('match2id')}|{matches[-1].get('match2id')}"
-    stages = _ov_odds(matches, key, focus, 2000, TZ)
+    sd, ri = None, (globals().get("REG") or {}).get(focus)  # REG exists only for the Liquipedia source
+    if ri:
+        try:
+            sd = loader.load_standings(focus, ri)
+        except Exception as e:
+            st.caption(f"Liquipedia standings are unavailable ({e}); falling back to what the match data shows.")
+    stages = _ov_odds(matches, key, focus, 2000, TZ, pm.standings_info(sd), (sd or {}).get("fetched_at"))
     if not stages:
         st.info("Not enough series for this tournament yet.")
         return
@@ -264,8 +270,14 @@ def _standings(matches, focus, ms):
                          width="stretch", column_config=cfg)
         if td["source"] == "none":
             st.caption("Brackets are not set, so only rank ranges are shown. Set them on the Playoff Odds page to see bracket odds.")
+        elif td["source"] == "Liquipedia standings":
+            st.caption("Groups and brackets come from the Liquipedia standings tables.")
         elif td["source"] != "saved configuration":
             st.caption(f"Brackets {td['source']}. Verify them on the Playoff Odds page.")
+        if not td.get("consistent", True):
+            st.caption("The groups have different advancement rules; the most common one is used for the bracket odds.")
+        if td.get("tiebreakers"):
+            st.caption("League tie-breakers: " + " → ".join(td["tiebreakers"]) + ". The simulator uses series wins → game difference → head-to-head → random.")
         if td["finished"]:
             st.caption("All series in this stage are finished: the standings are final.")
     if len(stages) == 1:
@@ -601,26 +613,39 @@ def playoff():
     if nwo:
         st.caption(f"{nwo} series in this selection are walkovers/forfeits. Their result counts as a series win; game difference uses the games actually played (0 if none).")
     cfg = pm.load_config(tour)
+    sinfo, _ri = {}, (globals().get("REG") or {}).get(tour)
+    if _ri:
+        try:
+            sinfo = pm.standings_info(loader.load_standings(tour, _ri))
+        except Exception as e:
+            st.caption(f"Liquipedia standings are unavailable ({e}).")
+    s_one = sinfo.get(sel[0]) if len(sel) == 1 else None
     fmts = {"single_table": "Single table", "groups": "Groups"}
-    saved, auto_g = pm.has_config(tour), pm.auto_groups(ms)
+    saved, auto_g = pm.has_config(tour), ((s_one or {}).get("groups") or pm.auto_groups(ms))
     fmt_default = cfg["format"] if saved and cfg["format"] in fmts else ("groups" if auto_g else "single_table")
     fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get, default=fmt_default) or "single_table"
     if auto_g and not saved:
         st.caption("Groups were detected automatically from the match data (section field).")
     groups = {"All": teams}
     if fmt == "groups":
-        g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in pm.auto_groups(ms).items() for t in ts}  # saved config, else groups detected from match sections
+        g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in auto_g.items() for t in ts}  # saved config, else groups from Liquipedia standings or match sections
         ge = st.data_editor(pd.DataFrame({"Team": teams, "Group": [g0.get(t, "A") for t in teams]}), hide_index=True,
                             disabled=["Team"], key=f"grp_{tour}", width="stretch")
         groups = {}
         for t, g in zip(ge.Team, ge.Group):
             groups.setdefault(str(g), []).append(t)
     br0 = cfg["brackets"]
-    if not saved and len(sel) == 1:
+    if not saved and s_one and s_one["brackets"]:
+        br0 = s_one["brackets"]
+        st.caption("Groups and brackets were read from the Liquipedia standings. Edit them if needed.")
+    elif not saved and len(sel) == 1:
         _inf = pm.infer_brackets(ms_t, sel[0], groups if fmt == "groups" else None)
         if _inf:
             br0 = _inf
             st.caption("Brackets were inferred from the teams that reached later stages. Edit them if the league rules differ.")
+    if s_one and s_one["tiebreakers"]:
+        st.caption("Liquipedia tie-breakers for this stage: " + " → ".join(s_one["tiebreakers"]) +
+                   ". This simulator uses series wins → game difference → head-to-head → random.")
     st.caption("Bracket: the rank (within the group if the format is Groups) decides each team's fate. Leave 'end' empty to run to the last rank.")
     be = st.data_editor(pd.DataFrame(br0), num_rows="dynamic", key=f"br_{tour}", width="stretch",
                         column_config={"start": st.column_config.NumberColumn("start", min_value=1, step=1),

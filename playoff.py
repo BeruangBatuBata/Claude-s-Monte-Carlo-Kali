@@ -1,6 +1,6 @@
 """Simulasi peluang playoff (Monte Carlo), tanpa UI.
 Tie-break (sama dengan versi lama): menang seri → selisih game → selisih game H2H antar tim yang seri → acak."""
-import json, math, os, re
+import collections, json, math, os, re
 import numpy as np, pandas as pd
 import parsing
 
@@ -211,7 +211,7 @@ def filter_stages(ms, stages):
     return [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in stages]
 
 
-_GROUP = re.compile(r"^group\s+\w+$", re.I)
+_GROUP = re.compile(r"^(?:.*\s)?group\s+\w+$", re.I)
 
 
 def auto_groups(ms):
@@ -303,7 +303,7 @@ def infer_brackets(ms_all, stage, groups=None):
     return [{"start": 1, "end": n, "name": "Advanced"}, {"start": n + 1, "end": None, "name": "Eliminated"}]
 
 
-def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC"):
+def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC", standings=None):
     """One entry per regular stage: {stage, groups, cur, res, brackets, source, finished}. No UI; [] if too little data.
     Groups: saved config, else detected from the match sections (so separate tables), else one table.
     Brackets: saved config (for its stages) > inferred from the teams that reached later stages > none (rank ranges only)."""
@@ -316,15 +316,20 @@ def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC"):
         if len(teams) < 2:
             continue
         use_saved = saved and (not cfg.get("stages") or stage in cfg["stages"])
-        gs = (cfg.get("groups") or auto_groups(ms)) if (use_saved and cfg["format"] == "groups") else ({} if use_saved else auto_groups(ms))
+        sinfo = (standings or {}).get(stage)
+        gs = (cfg.get("groups") or auto_groups(ms)) if (use_saved and cfg["format"] == "groups") else \
+            ({} if use_saved else ((sinfo or {}).get("groups") or auto_groups(ms)))
         groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()} if gs else {"All": teams}
         if use_saved:
             brackets, source = cfg["brackets"], "saved configuration"
+        elif sinfo and sinfo["brackets"]:
+            brackets, source = sinfo["brackets"], "Liquipedia standings"
         else:
             inf = infer_brackets(ms_all, stage, groups if gs else None)
             brackets, source = (inf, "inferred from the teams that reached later stages") if inf else ([], "none")
         cur, res, _ = simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, brackets, groups, n_sim, mode, False)
-        out.append({"stage": stage, "groups": gs, "cur": cur, "res": res, "brackets": brackets, "source": source, "finished": not unplayed})
+        out.append({"stage": stage, "groups": gs, "cur": cur, "res": res, "brackets": brackets, "source": source, "finished": not unplayed,
+                    "tiebreakers": (sinfo or {}).get("tiebreakers") or [], "consistent": (sinfo or {}).get("consistent", True)})
     return out
 
 
@@ -390,3 +395,52 @@ def match_center(ms, n_up=8, n_res=8, now=None, tz="UTC"):
     rows.sort(key=lambda r: r["_t"] if pd.notna(r["_t"]) else pd.Timestamp.max)
     cols = ["When", "Team A", "Team B", "BO", "A wins %", "Draw %", "B wins %", "Form A", "Form B", "Games (min)"]
     return pd.DataFrame([{k: v for k, v in r.items() if k != "_t"} for r in rows[:n_up]], columns=cols), recent_results(ms, n_res, tz)
+
+
+STATUS_NAMES = {"seedup": "Advance (seeded)", "up": "Advance", "stayup": "Stay up", "stay": "Stay", "down": "Drop down",
+                "elim": "Eliminated", "elimination": "Eliminated", "dq": "Disqualified"}
+TIEBREAK_NAMES = {"full.matchscore": "match score", "full.gamescore": "game score", "full.matchdiff": "match difference",
+                  "full.gamediff": "game difference", "h2hlegacy.matchscore": "head-to-head match score",
+                  "h2hlegacy.gamescore": "head-to-head game score", "full.disqualified": "disqualification", "full.manual": "manual decision"}
+
+
+def _runs(status):
+    out, start = [], 0
+    for i in range(1, len(status) + 1):
+        if i == len(status) or status[i] != status[start]:
+            out.append((start + 1, i, status[start]))
+            start = i
+    return out
+
+
+def standings_info(data):
+    """Parse a trimmed Liquipedia standings snapshot into {stage: {groups, brackets, tiebreakers, consistent}}.
+    groups: {title: [teams]} when the stage has 2+ tables; brackets: contiguous placement ranges that share an advancement
+    status (from the final round); tiebreakers: the league's own tie-break order."""
+    if not data or not data.get("tables"):
+        return {}
+    ents = data.get("entries") or []
+    per = {}
+    for t in data["tables"]:
+        es = [e for e in ents if e.get("pagename") == t.get("pagename") and e.get("standingsindex") == t.get("standingsindex")]
+        if not es:
+            continue
+        last = max(e.get("roundindex") or 0 for e in es)
+        fin = sorted((e for e in es if (e.get("roundindex") or 0) == last), key=lambda e: e.get("placement") or 99)
+        stage = parsing.get_stage_info(t.get("pagename"), t.get("section"))[0]
+        per.setdefault(stage, []).append({
+            "title": t.get("title") or t.get("section") or "", "tb": [TIEBREAK_NAMES.get(x, x) for x in t.get("tiebreakers") or []],
+            "teams": [parsing.normalize_team(e.get("opponentname")) for e in fin],
+            "status": [str(e.get("currentstatus") or e.get("definitestatus") or "") for e in fin]})
+    out = {}
+    for stage, tabs in per.items():
+        shapes = []
+        for tb in tabs:
+            runs = _runs(tb["status"]) if tb["status"] else []
+            shapes.append(tuple(runs) if len(runs) > 1 or (runs and runs[0][2]) else ())
+        common, cnt = collections.Counter(shapes).most_common(1)[0]
+        brackets = [{"start": s, "end": (None if i == len(common) - 1 else e),
+                     "name": STATUS_NAMES.get(st, st.replace("_", " ").title() or "Other")} for i, (s, e, st) in enumerate(common)] if common else []
+        out[stage] = {"groups": {tb["title"]: tb["teams"] for tb in tabs} if len(tabs) > 1 else {}, "brackets": brackets,
+                      "tiebreakers": tabs[0]["tb"], "consistent": cnt == len(shapes)}
+    return out

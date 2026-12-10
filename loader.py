@@ -524,7 +524,76 @@ def sync_all(manual, since_year=2024, max_tier=3, budget=45, pause=1.0):
         except Exception as e:
             print(f"FAILED {name}: {e}")
     print(f"Per-event: {done} processed, {_budget['used']}/{budget} requests used")
+    sync_standings(reg)
     return reg
+
+
+def sync_standings(reg):
+    """Fetch standings (groups, brackets, tie-breakers) for events that have none yet, newest first, while quota remains."""
+    todo = []
+    for name, info in reg.items():
+        if info.get("upcoming"):
+            continue
+        d = _read_json(_std_snap(name))
+        live = not info.get("final", not info.get("live", False))
+        age = None if not d or not d.get("fetched_at") else (pd.Timestamp.now("UTC") - pd.Timestamp(d["fetched_at"])).total_seconds() / 60
+        if d is None or (live and (age is None or age >= LIVE_TTL_MIN)):
+            todo.append((name, info))
+    todo.sort(key=lambda t: t[1].get("start") or "", reverse=True)
+    n = 0
+    for name, info in todo:
+        if budget_left() < 2:
+            break
+        try:
+            _write_json(_std_snap(name), _fetch_standings(info["path"]))
+            n += 1
+            print(f"{name}: standings fetched")
+            time.sleep(1.0)
+        except RateLimited as e:
+            print("STOPPED (API quota):", e)
+            break
+        except Exception as e:
+            print(f"FAILED standings {name}: {e}")
+    print(f"Standings: {n} fetched, {max(len(todo) - n, 0)} waiting")
+
+
+# ---------- standings (groups, advancement status, tie-breakers) ----------
+def _std_snap(key):
+    return os.path.join(DATA_DIR, "standings_" + key.replace(" ", "_").replace("/", "_") + ".json")
+
+
+def _fetch_standings(path):
+    """Standings tables + entries of an event (2 requests), trimmed to the fields the app uses."""
+    cond = {"conditions": f"[[parent::{path}]]"}
+    tables, entries = [], []
+    for t in _get("standingstable", cond):
+        ex = t.get("extradata") or {}
+        stats = sorted((ex.get("additionalStats") or {}).items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 99)
+        tables.append({"pagename": t.get("pagename"), "section": t.get("section"), "standingsindex": t.get("standingsindex"),
+                       "title": t.get("title"), "type": t.get("type"), "stagename": ex.get("stagename"),
+                       "tiebreakers": [v.get("id") for _, v in stats if isinstance(v, dict) and v.get("tiebreaker")]})
+    for e in _get("standingsentry", cond):
+        sb = e.get("scoreboard") or {}
+        entries.append({"pagename": e.get("pagename"), "standingsindex": e.get("standingsindex"), "opponentname": e.get("opponentname"),
+                        "placement": e.get("placement"), "roundindex": e.get("roundindex"), "currentstatus": e.get("currentstatus"),
+                        "definitestatus": e.get("definitestatus"), "points": sb.get("points"), "w": (sb.get("match") or {}).get("w")})
+    return {"fetched_at": _now(), "tables": tables, "entries": entries}
+
+
+def load_standings(key, info, force=False):
+    """Standings snapshot for an event: disk (final events forever, live events < 4 h) or the API. None if unavailable."""
+    final = info.get("final", not info.get("live", False))
+    f = _std_snap(key)
+    d = _read_json(f)
+    age = None if not d or not d.get("fetched_at") else (pd.Timestamp.now("UTC") - pd.Timestamp(d["fetched_at"])).total_seconds() / 60
+    if d and not force and (final or (age is not None and age < LIVE_TTL_MIN)):
+        return d
+    try:
+        new = _fetch_standings(info["path"])
+    except Exception:
+        return d  # stale snapshot (or None) when the API fails
+    _write_json(f, new)
+    return new
 
 
 def _add(names):
