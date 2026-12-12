@@ -207,6 +207,16 @@ def default_stages(info):
     return [s for s, pr in info.items() if pr < 40] or list(info)
 
 
+def default_stage(ms, info):
+    """One stage to simulate by default: the first regular stage that still has unplayed series, else the first regular stage.
+    (Groups and brackets are read per stage, so a single stage is the sensible starting point.)"""
+    regular = sorted(default_stages(info), key=lambda s: (info[s], s))
+    for s in regular:
+        if split_matches(filter_stages(ms, [s]))[2]:
+            return [s]
+    return regular[:1] or list(info)[:1]
+
+
 def filter_stages(ms, stages):
     return [m for m in ms if parsing.get_stage_info(m.get("pagename"), m.get("section"))[0] in stages]
 

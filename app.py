@@ -1,4 +1,4 @@
-import json, os, zoneinfo
+import hashlib, json, os, zoneinfo
 import altair as alt, pandas as pd, streamlit as st
 import core, loader
 import draft as dm
@@ -34,6 +34,11 @@ def _browser_tz():
 @st.cache_data
 def _demo():
     return core.prepare(core.demo_data())
+
+
+def _h(obj):
+    """Short stable hash: editors are keyed with it so they reset when their default content (e.g. API-derived) changes."""
+    return hashlib.md5(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:8]
 
 
 def pct(label):
@@ -572,7 +577,7 @@ def playoff():
     ms = [m for m in matches if m.get("tournament", "Unknown") == tour]
     ms_t = ms
     info = pm.stages_of(ms)
-    sel = c2.multiselect("Stage", sorted(info), default=pm.default_stages(info))
+    sel = c2.multiselect("Stage", sorted(info), default=pm.default_stage(ms, info))
     ms = pm.filter_stages(ms, sel)
     MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     dfmt = lambda d: f"{d.day} {MON[d.month - 1]}"
@@ -630,7 +635,7 @@ def playoff():
     if fmt == "groups":
         g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in auto_g.items() for t in ts}  # saved config, else groups from Liquipedia standings or match sections
         ge = st.data_editor(pd.DataFrame({"Team": teams, "Group": [g0.get(t, "A") for t in teams]}), hide_index=True,
-                            disabled=["Team"], key=f"grp_{tour}", width="stretch")
+                            disabled=["Team"], key=f"grp_{tour}_{_h(g0)}", width="stretch")
         groups = {}
         for t, g in zip(ge.Team, ge.Group):
             groups.setdefault(str(g), []).append(t)
@@ -643,11 +648,15 @@ def playoff():
         if _inf:
             br0 = _inf
             st.caption("Brackets were inferred from the teams that reached later stages. Edit them if the league rules differ.")
+    if not saved and br0 is cfg["brackets"]:
+        st.warning("These are generic default brackets, not read from Liquipedia"
+                   + ("; select a single stage to load them automatically." if len(sel) != 1
+                      else (" (no standings were found for this stage)." if _ri else " (Liquipedia standings need the Liquipedia source).")))
     if s_one and s_one["tiebreakers"]:
         st.caption("Liquipedia tie-breakers for this stage: " + " → ".join(s_one["tiebreakers"]) +
                    ". This simulator uses series wins → game difference → head-to-head → random.")
     st.caption("Bracket: the rank (within the group if the format is Groups) decides each team's fate. Leave 'end' empty to run to the last rank.")
-    be = st.data_editor(pd.DataFrame(br0), num_rows="dynamic", key=f"br_{tour}", width="stretch",
+    be = st.data_editor(pd.DataFrame(br0), num_rows="dynamic", key=f"br_{tour}_{_h(br0)}", width="stretch",
                         column_config={"start": st.column_config.NumberColumn("start", min_value=1, step=1),
                                        "end": st.column_config.NumberColumn("end", min_value=1, step=1),
                                        "name": st.column_config.TextColumn("name")})
