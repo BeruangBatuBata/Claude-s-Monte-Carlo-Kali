@@ -327,8 +327,8 @@ def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC", 
             continue
         use_saved = saved and (not cfg.get("stages") or stage in cfg["stages"])
         sinfo = (standings or {}).get(stage)
-        gs = (cfg.get("groups") or auto_groups(ms)) if (use_saved and cfg["format"] == "groups") else \
-            ({} if use_saved else ((sinfo or {}).get("groups") or auto_groups(ms)))
+        gs = (cfg.get("groups") or pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms))) if (use_saved and cfg["format"] == "groups") else \
+            ({} if use_saved else pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms)))
         groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()} if gs else {"All": teams}
         if use_saved:
             brackets, source = cfg["brackets"], "saved configuration"
@@ -423,6 +423,29 @@ def _runs(status):
     return out
 
 
+_GENERIC = {"", "standings", "standing", "table", "group table", "league table", "results", "group stage"}
+
+
+def _group_name(t):
+    """Name of a standings table: an informative section/title if there is one, else 'Group A/B/...' from the table index."""
+    for cand in (t.get("section"), t.get("title")):
+        c = str(cand or "").strip()
+        if c.lower() not in _GENERIC:
+            return c
+    return f"Group {chr(65 + int(t.get('standingsindex') or 0) % 26)}"
+
+
+def pick_groups(teams, *candidates):
+    """First candidate grouping with 2+ groups that covers every team exactly once; {} if none does."""
+    for gs in candidates:
+        if not gs or len(gs) < 2:
+            continue
+        seen = [x for ts in gs.values() for x in ts]
+        if set(teams) <= set(seen) and len(seen) == len(set(seen)):
+            return gs
+    return {}
+
+
 def standings_info(data):
     """Parse a trimmed Liquipedia standings snapshot into {stage: {groups, brackets, tiebreakers, consistent}}.
     groups: {title: [teams]} when the stage has 2+ tables; brackets: contiguous placement ranges that share an advancement
@@ -439,7 +462,7 @@ def standings_info(data):
         fin = sorted((e for e in es if (e.get("roundindex") or 0) == last), key=lambda e: e.get("placement") or 99)
         stage = parsing.get_stage_info(t.get("pagename"), t.get("section"))[0]
         per.setdefault(stage, []).append({
-            "title": t.get("title") or t.get("section") or "", "tb": [TIEBREAK_NAMES.get(x, x) for x in t.get("tiebreakers") or []],
+            "title": _group_name(t), "idx": t.get("standingsindex") or 0, "tb": [TIEBREAK_NAMES.get(x, x) for x in t.get("tiebreakers") or []],
             "teams": [parsing.normalize_team(e.get("opponentname")) for e in fin],
             "status": [str(e.get("currentstatus") or e.get("definitestatus") or "") for e in fin]})
     out = {}
@@ -451,6 +474,12 @@ def standings_info(data):
         common, cnt = collections.Counter(shapes).most_common(1)[0]
         brackets = [{"start": s, "end": (None if i == len(common) - 1 else e),
                      "name": STATUS_NAMES.get(st, st.replace("_", " ").title() or "Other")} for i, (s, e, st) in enumerate(common)] if common else []
-        out[stage] = {"groups": {tb["title"]: tb["teams"] for tb in tabs} if len(tabs) > 1 else {}, "brackets": brackets,
+        names = {}
+        for tb in sorted(tabs, key=lambda x: x["idx"]):  # unique group names (never let two tables overwrite each other)
+            nm = tb["title"] if tb["title"] not in names else f"{tb['title']} ({tb['idx'] + 1})"
+            names[nm] = tb["teams"]
+        allt = [x for v in names.values() for x in v]
+        groups = names if len(tabs) > 1 and len(allt) == len(set(allt)) else {}  # overlapping tables are rounds, not groups
+        out[stage] = {"groups": groups, "brackets": brackets,
                       "tiebreakers": tabs[0]["tb"], "consistent": cnt == len(shapes)}
     return out

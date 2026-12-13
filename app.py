@@ -626,11 +626,16 @@ def playoff():
             st.caption(f"Liquipedia standings are unavailable ({e}).")
     s_one = sinfo.get(sel[0]) if len(sel) == 1 else None
     fmts = {"single_table": "Single table", "groups": "Groups"}
-    saved, auto_g = pm.has_config(tour), ((s_one or {}).get("groups") or pm.auto_groups(ms))
+    saved = pm.has_config(tour)
+    _gs_std, _gs_sec = (s_one or {}).get("groups"), pm.auto_groups(ms)
+    auto_g = pm.pick_groups(teams, _gs_std, _gs_sec)  # a grouping is only used if it covers every team exactly once
+    g_src = "the Liquipedia standings" if (auto_g and auto_g is _gs_std) else "the match data (section field)"
     fmt_default = cfg["format"] if saved and cfg["format"] in fmts else ("groups" if auto_g else "single_table")
     fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get, default=fmt_default) or "single_table"
     if auto_g and not saved:
-        st.caption("Groups were detected automatically from the match data (section field).")
+        st.caption(f"Groups were detected automatically from {g_src}.")
+    elif _gs_std and not auto_g and not saved:
+        st.warning("Liquipedia lists several standings tables for this stage, but they do not cover the teams in the match data, so they were not used. Assign groups manually.")
     groups = {"All": teams}
     if fmt == "groups":
         g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in auto_g.items() for t in ts}  # saved config, else groups from Liquipedia standings or match sections
