@@ -714,13 +714,62 @@ def playoff():
     if not st.session_state.get("po_ran"):
         return
     cur, res, heat = _simulate(tuple(played), tuple(unplayed), tuple(full), forced, brackets, groups, n_sim, mode, bool(actual))
-    multi = len(groups) > 1
-    st.subheader("Standings at this time point")
-    st.dataframe(cur if multi else cur.drop(columns="Group"), hide_index=True, width="stretch")
-    st.subheader("Final odds")
     cfgc = {c: st.column_config.ProgressColumn(c, format="%.1f%%", min_value=0, max_value=100) for c in res if c.endswith("(%)")}
     cfgc["Avg. rank"] = st.column_config.NumberColumn(format="%.2f")
-    st.dataframe(res if multi else res.drop(columns="Group"), hide_index=True, width="stretch", column_config=cfgc)
+    group_names = list(dict.fromkeys(cur.Group))
+    names = [b["name"] for b in brackets]
+    base_pal = ["#4ADE80", "#6C8CFF", "#FBBF24", "#A78BFA", "#38BDF8"]
+    pal = base_pal[:len(names)] if len(names) < 2 else base_pal[:len(names) - 1] + ["#F87171"]
+
+    def charts(res_g, heat_g):
+        order, h = list(res_g.Team), max(200, 34 * len(res_g))
+        bc = [c for c in res_g if c.endswith("(%)")]
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Odds per bracket**")
+            if bc:
+                long = res_g.melt(id_vars=["Team"], value_vars=bc, var_name="Bracket", value_name="Probability %")
+                long["Bracket"] = long.Bracket.str.replace(" (%)", "", regex=False)
+                st.altair_chart(alt.Chart(long).mark_bar().encode(
+                    y=alt.Y("Team:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelLimit=260)),
+                    x=alt.X("Probability %:Q", title=None, scale=alt.Scale(domain=[0, 100])),
+                    color=alt.Color("Bracket:N", sort=names, scale=alt.Scale(domain=names, range=pal),
+                                    legend=alt.Legend(orient="bottom", title=None)),
+                    tooltip=["Team", "Bracket", alt.Tooltip("Probability %:Q", format=".1f")]).properties(height=h), width="stretch")
+            else:
+                st.caption("No brackets are set, so there are no bracket odds to chart.")
+        with c2:
+            st.markdown("**Rank distribution**")
+            base = alt.Chart(heat_g).encode(x=alt.X("Rank:O", title="Rank", axis=alt.Axis(labelAngle=0)),
+                                            y=alt.Y("Team:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelLimit=260)))
+            rect = base.mark_rect(cornerRadius=3, stroke="#0E1117", strokeWidth=2).encode(
+                color=alt.Color("Probability %:Q", scale=alt.Scale(type="sqrt", domain=[0, 100], range=["#1E2638", "#6C8CFF"]), legend=None),
+                tooltip=["Team", "Rank", alt.Tooltip("Probability %:Q", format=".1f")])
+            text = base.mark_text(fontSize=12).encode(
+                text=alt.condition(alt.datum["Probability %"] >= 1, alt.Text("Probability %:Q", format=".0f"), alt.value("")),
+                color=alt.condition(alt.datum["Probability %"] > 55, alt.value("#0E1117"), alt.value("#E6E9F0")))
+            st.altair_chart((rect + text).properties(height=h), width="stretch")
+            st.caption("Numbers = probability (%) that the team finishes at that rank. Blank = below 1%.")
+
+    def show_group(g, head):  # one group: its own standings, odds and charts
+        cur_g, res_g = cur[cur.Group == g].drop(columns="Group"), res[res.Group == g].drop(columns="Group")
+        head("Standings at this time point")
+        st.dataframe(cur_g, hide_index=True, width="stretch")
+        head("Final odds")
+        st.dataframe(res_g, hide_index=True, width="stretch", column_config=cfgc)
+        charts(res_g, heat[heat.Group == g])
+    if len(group_names) == 1:
+        show_group(group_names[0], st.subheader)
+    else:  # one tab per group, plus a combined table for comparing groups
+        for tab, g in zip(st.tabs(group_names + ["All groups"]), group_names + [None]):
+            with tab:
+                if g is None:
+                    st.markdown("**Standings at this time point**")
+                    st.dataframe(cur, hide_index=True, width="stretch")
+                    st.markdown("**Final odds**")
+                    st.dataframe(res, hide_index=True, width="stretch", column_config=cfgc)
+                else:
+                    show_group(g, lambda t: st.markdown(f"**{t}**"))
     with st.expander("ℹ️ Assumptions and limitations"):
         st.markdown("- **Tie-breakers:** series wins → game difference → head-to-head game difference among tied teams → random.\n"
                     "- **BO2 draws (1-1)** give no series win. **Walkovers** count as series wins; game difference uses games actually played.\n"
@@ -728,32 +777,6 @@ def playoff():
                     "- Only **single-table and group** formats are supported (no Swiss or elimination brackets).\n"
                     f"- Dates, days and weeks use your selected time zone (**{TZL}**).\n"
                     "- Results are estimates, not predictions.")
-    t1, t2 = st.tabs(["Odds per bracket", "Rank distribution"])
-    order = list(res.Team)
-    with t1:
-        bc = [c for c in res if c.endswith("(%)")]
-        long = res.melt(id_vars=["Team"], value_vars=bc, var_name="Bracket", value_name="Probability %")
-        long["Bracket"] = long.Bracket.str.replace(" (%)", "", regex=False)
-        names = [b["name"] for b in brackets]
-        base_pal = ["#4ADE80", "#6C8CFF", "#FBBF24", "#A78BFA", "#38BDF8"]
-        pal = base_pal[:len(names)] if len(names) < 2 else base_pal[:len(names) - 1] + ["#F87171"]
-        st.altair_chart(alt.Chart(long).mark_bar().encode(
-            y=alt.Y("Team:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelLimit=260)), x=alt.X("Probability %:Q", title=None, scale=alt.Scale(domain=[0, 100])),
-            color=alt.Color("Bracket:N", sort=names, scale=alt.Scale(domain=names, range=pal),
-                            legend=alt.Legend(orient="bottom", title=None)),
-            tooltip=["Team", "Bracket", alt.Tooltip("Probability %:Q", format=".1f")]).properties(height=max(240, 34 * len(order))),
-            width="stretch")
-    with t2:
-        base = alt.Chart(heat).encode(x=alt.X("Rank:O", title="Rank", axis=alt.Axis(labelAngle=0)),
-                                      y=alt.Y("Team:N", sort=order, title=None, axis=alt.Axis(labelOverlap=False, labelLimit=260)))
-        rect = base.mark_rect(cornerRadius=3, stroke="#0E1117", strokeWidth=2).encode(
-            color=alt.Color("Probability %:Q", scale=alt.Scale(type="sqrt", domain=[0, 100], range=["#1E2638", "#6C8CFF"]), legend=None),
-            tooltip=["Team", "Rank", alt.Tooltip("Probability %:Q", format=".1f")])
-        text = base.mark_text(fontSize=12).encode(
-            text=alt.condition(alt.datum["Probability %"] >= 1, alt.Text("Probability %:Q", format=".0f"), alt.value("")),
-            color=alt.condition(alt.datum["Probability %"] > 55, alt.value("#0E1117"), alt.value("#E6E9F0")))
-        st.altair_chart((rect + text).properties(height=max(200, 32 * len(order))), width="stretch")
-        st.caption("Numbers = probability (%) that the team finishes at that rank. Blank = below 1%.")
     cfg_json = json.dumps({"format": fmt, "groups": {g: ts for g, ts in groups.items()} if fmt == "groups" else {},
                            "brackets": brackets, "stages": sel}, indent=2, ensure_ascii=False)
     fname = f"{tour.replace(' ', '_')}.json"
