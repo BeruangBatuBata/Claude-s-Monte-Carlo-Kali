@@ -29,7 +29,8 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 7. DONE Auto highlights: `pm.team_highlights` (streaks of 3+, strength leader, biggest favourite, closest call; needs 6+ games) and `core.hero_highlights` (rise/fade/win rate; rise and win lines need 10+ picks). Rule-based, thresholds are function arguments. Playoff-race lines not included
 
 ## Still open
-- Use the league's own points rule (e.g. 3 per match win) and tie-break order in the simulator; today they are only displayed (simulator: series wins → game difference → head-to-head → random)
+- DONE (logic-tested only, not yet seen on real data): the simulator can rank by the league's own tie-break ids and an inferred points rule (`pm.league_rules`, `pm.simulate_rule`); the old ranking stays as fallback. To verify on real data: the caption under Standings and odds shows the inferred points rule and 'Our current order matches Liquipedia's table in X of Y groups'
+- Next ideas: Swiss / elimination formats, a manual override of the points rule, tie-break id `manual` (cannot be simulated)
 - Standings are fetched for the event's root page only; qualifier pages that are separate tournaments have no standings yet
 - Standings snapshots add to repository size (small, trimmed); watch it together with the match data
 - Walkovers: confirm against real data that standings/game difference match the league rules (check the caption count and send an example)

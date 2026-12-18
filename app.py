@@ -247,6 +247,24 @@ def _match_center(ms):
             st.caption("No finished series yet.")
 
 
+def _rules_caption(td):
+    """What ranking rules the odds are based on: the league's own (points rule + tie-break order) or the generic fallback."""
+    lr, tb = td.get("league_rules"), td.get("tiebreakers") or []
+    if lr and lr["ok"]:
+        bits = ["Ranked by the league's own rules: " + " → ".join(tb) + ". Teams still tied after that are ordered at random."]
+        if lr["text"]:
+            bits.append(f"Points rule (worked out from the Liquipedia standings): {lr['text']}.")
+        chk = td.get("order_check")
+        if chk and chk[1]:
+            bits.append(f"Our current order matches Liquipedia's table in {chk[0]} of {chk[1]} group{'s' if chk[1] > 1 else ''}"
+                        + ("." if chk[0] == chk[1] else " (the Liquipedia snapshot can be a few hours old, so small differences are normal)."))
+        st.caption(" ".join(bits))
+    elif tb or lr:
+        why = f" The league's own rules are not used because {lr['note']}." if lr else ""
+        st.caption(("League tie-breakers: " + " → ".join(tb) + ". " if tb else "") +
+                   "The simulator ranks by series wins → game difference → head-to-head → random." + why)
+
+
 def _standings(matches, focus, ms):
     key = f"{st.session_state.get('loaded_at')}|{len(matches)}|{matches[0].get('match2id')}|{matches[-1].get('match2id')}"
     sd, ri = None, (globals().get("REG") or {}).get(focus)  # REG exists only for the Liquipedia source
@@ -271,7 +289,7 @@ def _standings(matches, focus, ms):
         for g in groups:  # one separate table per group
             if len(groups) > 1:
                 st.markdown(f"**{g}**")
-            st.dataframe(t[t.Group == g][["Rank", "Team", "Series (W-L)", "Games (W-L)", "Diff"] + extra], hide_index=True,
+            st.dataframe(t[t.Group == g][["Rank", "Team"] + (["Pts"] if "Pts" in t else []) + ["Series (W-L)", "Games (W-L)", "Diff"] + extra], hide_index=True,
                          width="stretch", column_config=cfg)
         if td["source"] == "none":
             st.caption("Brackets are not set, so only rank ranges are shown. Set them on the Playoff Odds page to see bracket odds.")
@@ -281,8 +299,7 @@ def _standings(matches, focus, ms):
             st.caption(f"Brackets {td['source']}. Verify them on the Playoff Odds page.")
         if not td.get("consistent", True):
             st.caption("The groups have different advancement rules; the most common one is used for the bracket odds.")
-        if td.get("tiebreakers"):
-            st.caption("League tie-breakers: " + " → ".join(td["tiebreakers"]) + ". The simulator uses series wins → game difference → head-to-head → random.")
+        _rules_caption(td)
         if td["finished"]:
             st.caption("All series in this stage are finished: the standings are final.")
     if len(stages) == 1:
@@ -744,9 +761,21 @@ def playoff():
         st.warning("These are generic default brackets, not read from Liquipedia"
                    + ("; select a single stage to load them automatically." if len(sel) != 1
                       else (" (no standings were found for this stage)." if _ri else " (Liquipedia standings need the Liquipedia source).")))
+    lr = pm.league_rules(s_one, full) if s_one else None
+    rules = None
     if s_one and s_one["tiebreakers"]:
-        st.caption("Liquipedia tie-breakers for this stage: " + " → ".join(s_one["tiebreakers"]) +
-                   ". This simulator uses series wins → game difference → head-to-head → random.")
+        if lr and lr["ok"]:
+            st.caption("Liquipedia tie-breakers for this stage: " + " → ".join(s_one["tiebreakers"])
+                       + (f". Points rule worked out from the standings: {lr['text']}" if lr["text"] else "") + ".")
+            if st.toggle("Rank by the league's own rules", value=True, key=f"po_lr_{tour}_{sel[0]}",
+                         help="On: the league's points rule and tie-break order decide the ranking, tie-breakers between tied teams use only their "
+                              "matches against each other, and teams still tied are ordered at random. Off: series wins → game difference → "
+                              "head-to-head game difference → random."):
+                rules = {"crit": lr["crit"], "rule": lr["rule"]}
+        else:
+            st.caption("Liquipedia tie-breakers for this stage: " + " → ".join(s_one["tiebreakers"]) +
+                       ". This simulator ranks by series wins → game difference → head-to-head → random"
+                       + (f" (the league's own rules are not used because {lr['note']})." if lr else "."))
     st.caption("Bracket: the rank (within the group if the format is Groups) decides each team's fate. Leave 'end' empty to run to the last rank.")
     be = st.data_editor(pd.DataFrame(br0), num_rows="dynamic", key=f"br_{tour}_{_h(br0)}", width="stretch",
                         column_config={"start": st.column_config.NumberColumn("start", min_value=1, step=1),
@@ -800,7 +829,7 @@ def playoff():
         st.session_state["po_ran"] = True
     if not st.session_state.get("po_ran"):
         return
-    cur, res, heat = _simulate(tuple(played), tuple(unplayed), tuple(full), forced, brackets, groups, n_sim, mode, bool(actual))
+    cur, res, heat = _simulate(tuple(played), tuple(unplayed), tuple(full), forced, brackets, groups, n_sim, mode, bool(actual), rules)
     cfgc = {c: st.column_config.ProgressColumn(c, format="%.1f%%", min_value=0, max_value=100) for c in res if c.endswith("(%)")}
     cfgc["Avg. rank"] = st.column_config.NumberColumn(format="%.2f")
     group_names = list(dict.fromkeys(cur.Group))
@@ -858,7 +887,8 @@ def playoff():
                 else:
                     show_group(g, lambda t: st.markdown(f"**{t}**"))
     with st.expander("ℹ️ Assumptions and limitations"):
-        st.markdown("- **Tie-breakers:** series wins → game difference → head-to-head game difference among tied teams → random.\n"
+        st.markdown(("- **Ranking:** the league's own rules (points rule and tie-break order from the Liquipedia standings); teams still tied are ordered at random.\n"
+                     if rules else "- **Tie-breakers:** series wins → game difference → head-to-head game difference among tied teams → random.\n") +
                     "- **BO2 draws (1-1)** give no series win. **Walkovers** count as series wins; game difference uses games actually played.\n"
                     "- **Team strength** = smoothed game win rate with the log5 formula; early in a season it is close to 50/50.\n"
                     "- Only **single-table and group** formats are supported (no Swiss or elimination brackets).\n"

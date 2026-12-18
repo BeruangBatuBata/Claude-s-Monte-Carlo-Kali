@@ -109,9 +109,210 @@ def _order(W, D, Hm, Dp, tie):
     return out
 
 
-def standings(teams, played):
+# ---------- league ranking rules (points rule + tie-break order from the Liquipedia standings) ----------
+_SCOPES, _METRICS = ("full", "ml", "h2hlegacy"), ("points", "matchscore", "gamescore", "matchdiff", "gamediff")
+_NOOP_TB = {"full.disqualified", "full.manual"}  # nothing to simulate
+CLASSES = ("wb", "ws", "ls", "lb", "d")  # win without losing a game, other win, loss after winning a game, loss without winning one, draw
+CLASS_TEXT = {"wb": "win without dropping a game", "ws": "other win", "ls": "loss after winning a game", "lb": "loss without winning a game", "d": "draw"}
+
+
+def parse_tiebreakers(ids):
+    """([(scope, metric), ...], [unsupported ids]). Scope 'full' = whole table, 'ml'/'h2hlegacy' = only matches between the tied teams."""
+    crit, bad = [], []
+    for i in ids or []:
+        if i in _NOOP_TB:
+            continue
+        scope, _, metric = str(i).partition(".")
+        if scope in _SCOPES and metric in _METRICS:
+            crit.append((scope, metric))
+        else:
+            bad.append(i)
+    return crit, bad
+
+
+def _cls(w, own, opp, me):
+    """Result class of a series for team `me` (1 = first team, 2 = second); w = winner code (0 = draw)."""
+    if w == 0:
+        return "d"
+    return ("wb" if opp == 0 else "ws") if w == me else ("lb" if own == 0 else "ls")
+
+
+def _pts(rule, cls):
+    return rule[CLASSES.index(cls)] if rule else 0
+
+
+def _arrays(teams, played, rule=None):
+    """Totals and pairwise tables of the played series: W, L, GW, GL, P (n,) and Wm, Gm, Pm (n, n; row = team, column = opponent)."""
+    n, ix = len(teams), {t: i for i, t in enumerate(teams)}
+    W, L, GW, GL, P = (np.zeros(n, int) for _ in range(5))
+    Wm, Gm, Pm = (np.zeros((n, n), int) for _ in range(3))
+    for a, b, w, sa, sb in played:
+        i, j = ix[a], ix[b]
+        GW[i] += sa; GL[i] += sb; GW[j] += sb; GL[j] += sa
+        Gm[i, j] += sa; Gm[j, i] += sb
+        if w == 1: W[i] += 1; L[j] += 1; Wm[i, j] += 1
+        elif w == 2: W[j] += 1; L[i] += 1; Wm[j, i] += 1
+        pa, pb = _pts(rule, _cls(w, sa, sb, 1)), _pts(rule, _cls(w, sb, sa, 2))
+        P[i] += pa; P[j] += pb; Pm[i, j] += pa; Pm[j, i] += pb
+    return W, L, GW, GL, P, Wm, Gm, Pm
+
+
+def _metric(A, g, scope, metric):
+    W, L, GW, GL, P, Wm, Gm, Pm = A
+    if scope == "full":
+        return {"points": P, "matchscore": W, "gamescore": GW, "matchdiff": W - L, "gamediff": GW - GL}[metric][g]
+    s = np.ix_(g, g)  # mini-league: only the matches between the tied teams
+    if metric == "points": return Pm[s].sum(1)
+    if metric == "matchscore": return Wm[s].sum(1)
+    if metric == "gamescore": return Gm[s].sum(1)
+    if metric == "matchdiff": return (Wm - Wm.T)[s].sum(1)
+    return (Gm - Gm.T)[s].sum(1)
+
+
+def _order_rule(A, crit, tie):
+    """Team indices best to worst: apply each tie-break in turn to the teams still tied, then random."""
+    groups = [list(range(len(tie)))]
+    for scope, metric in crit:
+        if all(len(g) == 1 for g in groups):
+            break
+        nxt = []
+        for g in groups:
+            if len(g) == 1:
+                nxt.append(g)
+                continue
+            g = np.array(g)
+            v = _metric(A, g, scope, metric)
+            o = np.argsort(-v, kind="stable")
+            g, v = g[o], v[o]
+            s = 0
+            for k in range(1, len(g) + 1):
+                if k == len(g) or v[k] != v[s]:
+                    nxt.append(g[s:k].tolist())
+                    s = k
+        groups = nxt
+    return [t for g in groups for t in sorted(g, key=lambda x: tie[x])]
+
+
+def infer_points_rule(played, pts, max_miss=.25):
+    """Points per result class, found by matching the points in the Liquipedia standings with the played series.
+    Returns {"rule": (wb, ws, ls, lb, d), "fit": (teams matched, teams), "ambiguous": bool} or None when no rule fits well enough."""
+    have = {t: int(round(v)) for t, v in (pts or {}).items() if v is not None and pd.notna(v)}
+    if len(have) < 3 or not any(have.values()):
+        return None
+    teams = sorted(have)
+    ix = {t: i for i, t in enumerate(teams)}
+    C = np.zeros((len(teams), len(CLASSES)), int)
+    for a, b, w, sa, sb in played:
+        if a in ix: C[ix[a], CLASSES.index(_cls(w, sa, sb, 1))] += 1
+        if b in ix: C[ix[b], CLASSES.index(_cls(w, sb, sa, 2))] += 1
+    y = np.array([have[t] for t in teams])
+    cand = np.array([(wb, ws, ls, lb, d) for wb in range(1, 6) for ws in range(wb + 1) for ls in range(ws + 1)
+                     for lb in range(ls + 1) for d in range(wb + 1)])
+    fits = ((C @ cand.T) == y[:, None]).sum(0)
+    cx = (cand[:, 1] != cand[:, 0]).astype(int) + (cand[:, 2] != 0) * 1 + (cand[:, 3] != 0) * 1 + (cand[:, 4] != 0) * 1  # complexity: deviations from "x points per win"
+    best = fits.max()
+    if best < len(teams) - int(len(teams) * max_miss):
+        return None
+    top = np.nonzero(fits == best)[0]
+    top = top[cx[top] == cx[top].min()]
+    return {"rule": tuple(int(x) for x in cand[top[0]]), "fit": (int(best), len(teams)), "ambiguous": len(top) > 1}
+
+
+def rule_text(rule):
+    wb, ws, ls, lb, d = rule
+    if wb == ws and not (ls or lb or d):
+        return f"{wb} point{'s' if wb != 1 else ''} per series win"
+    parts = [f"{CLASS_TEXT[c]}: {v}" for c, v in zip(CLASSES, rule) if v or c in ("wb", "ws")]
+    return "points: " + ", ".join(parts)
+
+
+def league_rules(sinfo, full):
+    """Ranking rules for one stage from its standings info. Returns None when the standings give no tie-breakers, else
+    {"ok": True, "crit", "rule", "text", "fit"} to rank by the league's rules, or {"ok": False, "note"} when they cannot be used safely."""
+    ids = (sinfo or {}).get("tb_ids")
+    crit, bad = parse_tiebreakers(ids)
+    if not ids or (not crit and not bad):
+        return None
+    if bad:
+        return {"ok": False, "note": "these tie-breakers are not supported yet: " + ", ".join(bad)}
+    if not crit:
+        return None
+    rule, fit, text = None, None, ""
+    if any(m == "points" for _, m in crit):
+        inf = infer_points_rule(full, sinfo.get("points"))
+        if not inf:
+            return {"ok": False, "note": "the points rule could not be worked out from the standings"}
+        if inf["ambiguous"]:
+            return {"ok": False, "note": "the points rule is still ambiguous (more results are needed to tell it apart)"}
+        rule, fit, text = inf["rule"], inf["fit"], rule_text(inf["rule"])
+    return {"ok": True, "crit": tuple(crit), "rule": rule, "text": text, "fit": fit}
+
+
+def check_order(cur, orders):
+    """(tables whose order we reproduce, tables compared): our current ranking vs Liquipedia's own table order."""
+    ok = tot = 0
+    for o in orders or []:
+        o = [t for t in o if t]
+        sel = cur[cur.Team.isin(o)]
+        if len(sel) != len(o) or len(o) < 2:
+            continue
+        tot += 1
+        ok += list(sel.sort_values("Rank").Team) == o
+    return ok, tot
+
+
+def simulate_rule(teams, played, unplayed, forced, crit, rule, n_sim=5000, mode="strength", seed=0):
+    """Like `simulate`, but ranks by the league's own criteria (`crit`) and points rule. Returns [team, rank-1] counts."""
+    n, ix = len(teams), {t: i for i, t in enumerate(teams)}
+    W0, L0, GW0, GL0, P0, Wm0, Gm0, Pm0 = _arrays(teams, played, rule)
+    rng = np.random.default_rng(seed)
+    rep = lambda a: np.tile(a, (n_sim,) + (1,) * a.ndim)
+    W, L, GW, GL, P, Wm, Gm, Pm = (rep(a).astype(np.int32) for a in (W0, L0, GW0, GL0, P0, Wm0, Gm0, Pm0))
+    rate = (GW0 + 3) / (GW0 + GL0 + 6)
+    for a, b, dt, bo in unplayed:
+        if a not in ix or b not in ix:
+            continue
+        i, j = ix[a], ix[b]
+        ra, rb = rate[i], rate[j]
+        p = .5 if mode == "even" else ra * (1 - rb) / (ra * (1 - rb) + rb * (1 - ra))
+        rows = outcome_table(bo if bo in (1, 2, 3, 5, 7) else 3, p)
+        pr = np.array([r[3] for r in rows])
+        code = forced.get((a, b, dt), "random")
+        if code != "random":
+            mask = np.array([r[0] == code or (code in ("A*", "B*") and r[0][0] == code[0]) for r in rows])
+            if mask.any():
+                pr = np.where(mask, pr, 0)
+        k = rng.choice(len(rows), size=n_sim, p=pr / pr.sum())
+        t = np.array([[r[0][0] == "A", r[0][0] == "B", r[1], r[2],
+                       _pts(rule, _cls(0 if r[0] == "DRAW" else (1 if r[0][0] == "A" else 2), r[1], r[2], 1)),
+                       _pts(rule, _cls(0 if r[0] == "DRAW" else (1 if r[0][0] == "A" else 2), r[2], r[1], 2))] for r in rows], int)[k]
+        aw, bw, ga, gb, pa, pb = t.T
+        W[:, i] += aw; W[:, j] += bw; L[:, i] += bw; L[:, j] += aw
+        GW[:, i] += ga; GL[:, i] += gb; GW[:, j] += gb; GL[:, j] += ga
+        P[:, i] += pa; P[:, j] += pb
+        Wm[:, i, j] += aw; Wm[:, j, i] += bw
+        Gm[:, i, j] += ga; Gm[:, j, i] += gb
+        Pm[:, i, j] += pa; Pm[:, j, i] += pb
+    tie, ranks = rng.random((n_sim, n)), np.zeros((n, n), int)
+    for s in range(n_sim):
+        A = (W[s], L[s], GW[s], GL[s], P[s], Wm[s], Gm[s], Pm[s])
+        for pos, t in enumerate(_order_rule(A, crit, tie[s])):
+            ranks[t, pos] += 1
+    return ranks
+
+
+def standings(teams, played, rules=None):
     ix, W, L, GW, GL, Dp = _base(teams, played)
     D = GW - GL
+    if rules:  # the league's own criteria
+        A = _arrays(teams, played, rules.get("rule"))
+        o = _order_rule(A, rules["crit"], np.zeros(len(teams)))
+        t = pd.DataFrame({"Rank": range(1, len(o) + 1), "Team": [teams[i] for i in o],
+                          "Series (W-L)": [f"{W[i]}-{L[i]}" for i in o],
+                          "Games (W-L)": [f"{GW[i]}-{GL[i]}" for i in o], "Diff": [int(D[i]) for i in o]})
+        if rules.get("rule"):
+            t.insert(2, "Pts", [int(A[4][i]) for i in o])
+        return t
     o = _order(W, D, np.zeros_like(Dp), Dp, np.zeros(len(teams)))
     return pd.DataFrame({"Rank": range(1, len(o) + 1), "Team": [teams[i] for i in o],
                          "Series (W-L)": [f"{W[i]}-{L[i]}" for i in o],
@@ -304,7 +505,7 @@ def series_odds(ra, rb, bo=3, mode="strength"):
             "B": sum(r[3] for r in rows if r[0][0] == "B")}
 
 
-def simulate_groups(played, unplayed, full, forced, brackets, groups, n_sim, mode, show_final):
+def simulate_groups(played, unplayed, full, forced, brackets, groups, n_sim, mode, show_final, rules=None):
     """Standings, final-position odds and rank heat-map data for every group. Pure function (no UI), cacheable."""
     cur_all, res_all, heat = [], [], []
     for g, ts in groups.items():
@@ -313,11 +514,11 @@ def simulate_groups(played, unplayed, full, forced, brackets, groups, n_sim, mod
             continue
         inside = lambda m: m[0] in ts and m[1] in ts
         P, U = [m for m in played if inside(m)], [m for m in unplayed if inside(m)]
-        cur = standings(T, P)
-        ranks = simulate(T, P, U, forced, n_sim, mode)
+        cur = standings(T, P, rules)
+        ranks = simulate_rule(T, P, U, forced, rules["crit"], rules.get("rule"), n_sim, mode) if rules else simulate(T, P, U, forced, n_sim, mode)
         fin = None
         if show_final:
-            f = standings(T, [m for m in full if inside(m)])
+            f = standings(T, [m for m in full if inside(m)], rules)
             fin = dict(zip(f.Team, f.Rank))
         res = result_table(T, ranks, n_sim, brackets, dict(zip(cur.Team, cur.Rank)), fin)
         h = pd.DataFrame(ranks / n_sim * 100, index=T, columns=range(1, len(T) + 1))
@@ -386,9 +587,13 @@ def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC", 
         else:
             inf = infer_brackets(ms_all, stage, groups if gs else None)
             brackets, source = (inf, "inferred from the teams that reached later stages") if inf else ([], "none")
-        cur, res, _ = simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, brackets, groups, n_sim, mode, False)
+        lr = league_rules(sinfo, full)
+        rules = {"crit": lr["crit"], "rule": lr["rule"]} if lr and lr["ok"] else None
+        cur, res, _ = simulate_groups(tuple(played), tuple(unplayed), tuple(full), {}, brackets, groups, n_sim, mode, False, rules)
+        chk = check_order(cur, (sinfo or {}).get("orders")) if rules else None
         out.append({"stage": stage, "groups": gs, "cur": cur, "res": res, "brackets": brackets, "source": source, "finished": not unplayed,
-                    "tiebreakers": (sinfo or {}).get("tiebreakers") or [], "consistent": (sinfo or {}).get("consistent", True)})
+                    "tiebreakers": (sinfo or {}).get("tiebreakers") or [], "consistent": (sinfo or {}).get("consistent", True),
+                    "league_rules": lr, "order_check": chk})
     return out
 
 
@@ -458,9 +663,9 @@ def match_center(ms, n_up=8, n_res=8, now=None, tz="UTC"):
 
 STATUS_NAMES = {"seedup": "Advance (seeded)", "up": "Advance", "stayup": "Stay up", "stay": "Stay", "down": "Drop down",
                 "elim": "Eliminated", "elimination": "Eliminated", "dq": "Disqualified"}
-TIEBREAK_NAMES = {"full.matchscore": "match score", "full.gamescore": "game score", "full.matchdiff": "match difference",
-                  "full.gamediff": "game difference", "h2hlegacy.matchscore": "head-to-head match score",
-                  "h2hlegacy.gamescore": "head-to-head game score", "full.disqualified": "disqualification", "full.manual": "manual decision"}
+_TB_METRIC = {"points": "points", "matchscore": "match score", "gamescore": "game score", "matchdiff": "match difference", "gamediff": "game difference"}
+TIEBREAK_NAMES = {"full.disqualified": "disqualification", "full.manual": "manual decision"}
+TIEBREAK_NAMES.update({f"{sc}.{m}": (name if sc == "full" else f"head-to-head {name}") for sc in _SCOPES for m, name in _TB_METRIC.items()})
 
 
 def _runs(status):
@@ -512,7 +717,8 @@ def standings_info(data):
         stage = parsing.get_stage_info(t.get("pagename"), t.get("section"))[0]
         per.setdefault(stage, []).append({
             "title": _group_name(t), "idx": t.get("standingsindex") or 0, "tb": [TIEBREAK_NAMES.get(x, x) for x in t.get("tiebreakers") or []],
-            "teams": [parsing.normalize_team(e.get("opponentname")) for e in fin],
+            "teams": [parsing.normalize_team(e.get("opponentname")) for e in fin], "ids": list(t.get("tiebreakers") or []),
+            "pts": {parsing.normalize_team(e.get("opponentname")): e.get("points") for e in fin},
             "status": [str(e.get("currentstatus") or e.get("definitestatus") or "") for e in fin]})
     out = {}
     for stage, tabs in per.items():
@@ -529,6 +735,9 @@ def standings_info(data):
             names[nm] = tb["teams"]
         allt = [x for v in names.values() for x in v]
         groups = names if len(tabs) > 1 and len(allt) == len(set(allt)) else {}  # overlapping tables are rounds, not groups
-        out[stage] = {"groups": groups, "brackets": brackets,
-                      "tiebreakers": tabs[0]["tb"], "consistent": cnt == len(shapes)}
+        pts = {}
+        for tb in sorted(tabs, key=lambda x: x["idx"]):
+            pts.update(tb["pts"])
+        out[stage] = {"groups": groups, "brackets": brackets, "tiebreakers": tabs[0]["tb"], "consistent": cnt == len(shapes),
+                      "tb_ids": tabs[0]["ids"], "points": pts, "orders": [tb["teams"] for tb in tabs]}
     return out
