@@ -193,10 +193,23 @@ def _order_rule(A, crit, tie):
     return [t for g in groups for t in sorted(g, key=lambda x: tie[x])]
 
 
-def infer_points_rule(played, pts, max_miss=.25):
+def _synced(played, pts, wins):
+    """{team: points} for teams whose Liquipedia series wins equal the wins in our data. The standings snapshot can be hours old:
+    a team that has played since then is left out, so a stale snapshot cannot hide the rule. Without `wins`, every team with points counts."""
+    have = {t: int(round(v)) for t, v in (pts or {}).items() if v is not None and pd.notna(v)}
+    if not wins or all(v is None for v in wins.values()):
+        return have
+    ours = {}
+    for a, b, w, sa, sb in played:
+        ours[a] = ours.get(a, 0) + (w == 1)
+        ours[b] = ours.get(b, 0) + (w == 2)
+    return {t: v for t, v in have.items() if wins.get(t) is not None and int(wins[t]) == ours.get(t, 0)}
+
+
+def infer_points_rule(played, pts, max_miss=.25, wins=None):
     """Points per result class, found by matching the points in the Liquipedia standings with the played series.
     Returns {"rule": (wb, ws, ls, lb, d), "fit": (teams matched, teams), "ambiguous": bool} or None when no rule fits well enough."""
-    have = {t: int(round(v)) for t, v in (pts or {}).items() if v is not None and pd.notna(v)}
+    have = _synced(played, pts, wins)
     if len(have) < 3 or not any(have.values()):
         return None
     teams = sorted(have)
@@ -216,6 +229,24 @@ def infer_points_rule(played, pts, max_miss=.25):
     top = np.nonzero(fits == best)[0]
     top = top[cx[top] == cx[top].min()]
     return {"rule": tuple(int(x) for x in cand[top[0]]), "fit": (int(best), len(teams)), "ambiguous": len(top) > 1}
+
+
+def points_check(played, pts, wins=None):
+    """(message, rows) explaining why the points rule could not be worked out; rows = [(team, Liquipedia points, Liquipedia wins, our wins)]."""
+    ours = {}
+    for a, b, w, sa, sb in played:
+        ours[a] = ours.get(a, 0) + (w == 1)
+        ours[b] = ours.get(b, 0) + (w == 2)
+    rows = [(t, (pts or {}).get(t), (wins or {}).get(t), ours.get(t, 0)) for t in sorted(pts or {})]
+    vals = [v for v in (pts or {}).values() if v is not None and pd.notna(v)]
+    if not vals:
+        return "Liquipedia gives no points for this stage", rows
+    if not any(vals):
+        return "Liquipedia shows 0 points for every team (no points system, or the table is not updated yet)", rows
+    sync = _synced(played, pts, wins)
+    if len(sync) < 3:
+        return f"the Liquipedia snapshot is out of date: only {len(sync)} of {len(vals)} teams have the same number of wins as our data (click Load to refresh)", rows
+    return f"no simple points rule matches the Liquipedia points of the {len(sync)} teams that are up to date", rows
 
 
 def rule_text(rule):
@@ -239,9 +270,10 @@ def league_rules(sinfo, full):
         return None
     rule, fit, text = None, None, ""
     if any(m == "points" for _, m in crit):
-        inf = infer_points_rule(full, sinfo.get("points"))
+        inf = infer_points_rule(full, sinfo.get("points"), wins=sinfo.get("wins"))
         if not inf:
-            return {"ok": False, "note": "the points rule could not be worked out from the standings"}
+            why, rows = points_check(full, sinfo.get("points"), sinfo.get("wins"))
+            return {"ok": False, "note": "the points rule could not be worked out: " + why, "diag": rows}
         if inf["ambiguous"]:
             return {"ok": False, "note": "the points rule is still ambiguous (more results are needed to tell it apart)"}
         rule, fit, text = inf["rule"], inf["fit"], rule_text(inf["rule"])
@@ -719,6 +751,7 @@ def standings_info(data):
             "title": _group_name(t), "idx": t.get("standingsindex") or 0, "tb": [TIEBREAK_NAMES.get(x, x) for x in t.get("tiebreakers") or []],
             "teams": [parsing.normalize_team(e.get("opponentname")) for e in fin], "ids": list(t.get("tiebreakers") or []),
             "pts": {parsing.normalize_team(e.get("opponentname")): e.get("points") for e in fin},
+            "wins": {parsing.normalize_team(e.get("opponentname")): e.get("w") for e in fin},
             "status": [str(e.get("currentstatus") or e.get("definitestatus") or "") for e in fin]})
     out = {}
     for stage, tabs in per.items():
@@ -735,9 +768,10 @@ def standings_info(data):
             names[nm] = tb["teams"]
         allt = [x for v in names.values() for x in v]
         groups = names if len(tabs) > 1 and len(allt) == len(set(allt)) else {}  # overlapping tables are rounds, not groups
-        pts = {}
+        pts, wins = {}, {}
         for tb in sorted(tabs, key=lambda x: x["idx"]):
             pts.update(tb["pts"])
+            wins.update(tb["wins"])
         out[stage] = {"groups": groups, "brackets": brackets, "tiebreakers": tabs[0]["tb"], "consistent": cnt == len(shapes),
-                      "tb_ids": tabs[0]["ids"], "points": pts, "orders": [tb["teams"] for tb in tabs]}
+                      "tb_ids": tabs[0]["ids"], "points": pts, "wins": wins, "orders": [tb["teams"] for tb in tabs]}
     return out

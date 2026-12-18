@@ -263,6 +263,10 @@ def _rules_caption(td):
         why = f" The league's own rules are not used because {lr['note']}." if lr else ""
         st.caption(("League tie-breakers: " + " → ".join(tb) + ". " if tb else "") +
                    "The simulator ranks by series wins → game difference → head-to-head → random." + why)
+        if lr and lr.get("diag"):
+            with st.expander("Points check: Liquipedia standings vs our data"):
+                st.dataframe(pd.DataFrame(lr["diag"], columns=["Team", "Liquipedia points", "Liquipedia wins", "Our series wins"]),
+                             hide_index=True, width="stretch")
 
 
 def _standings(matches, focus, ms):
@@ -369,7 +373,7 @@ def _hero_map():
     if t.empty:
         st.info("No hero reaches the minimum picks in the selected data.")
         return
-    top = t.nlargest(10, "Presence %")
+    top = t.nlargest(8, "Presence %")
     base = alt.Chart(t).encode(
         x=alt.X("Presence %:Q", title="Presence % (pick + ban, share of games)"),
         y=alt.Y("Win %:Q", title="Win %", scale=alt.Scale(zero=False)))
@@ -380,11 +384,11 @@ def _hero_map():
                         legend=alt.Legend(orient="bottom")),
         tooltip=["Hero", alt.Tooltip("Presence %:Q", format=".1f"), alt.Tooltip("Pick %:Q", format=".1f"), alt.Tooltip("Ban %:Q", format=".1f"),
                  alt.Tooltip("Win %:Q", format=".1f"), alt.Tooltip("Win % 95% CI:N", title="Win % 95% CI"), "Picks", "Sample"])
-    labels = alt.Chart(top).mark_text(dy=-12, fontSize=11).encode(x="Presence %:Q", y="Win %:Q", text="Hero:N")
+    labels = alt.Chart(top).mark_text(dy=-13, fontSize=11, color="#E6E9F0").encode(x="Presence %:Q", y="Win %:Q", text="Hero:N")
     rule = alt.Chart(pd.DataFrame({"y": [50]})).mark_rule(strokeDash=[4, 4], color="#888").encode(y="y:Q")
     st.altair_chart((rule + pts + labels).properties(height=420), width="stretch")
     st.caption(f"{len(t)} heroes with at least {mn} picks. Top right: contested and winning. Top left: winning but rarely used. "
-               "Bottom right: popular but losing. Bubble size = picks; colour = sample size (grey = low, treat with care). Labels mark the 10 most contested heroes.")
+               "Bottom right: popular but losing. Bubble size = picks; colour = sample size (grey = low, treat with care). Labels mark the 8 most contested heroes.")
 
 
 def _role_meta():
@@ -399,12 +403,11 @@ def _role_meta():
     cols = st.columns(len(dm.ROLES))
     for col, r in zip(cols, dm.ROLES):
         col.markdown(f"**{r}**")
-        t = tabs[r].assign(Sample=tabs[r].Sample.str.split().str[0])
-        col.dataframe(t[["Hero", "Picks", "Win %", "Sample"]], hide_index=True, width="stretch",
+        col.dataframe(tabs[r][["Hero", "Picks", "Win %"]], hide_index=True, width="stretch",
                       column_config={"Win %": st.column_config.NumberColumn("Win %", format="%.0f%%")})
     if chk["status"] == "ok":
         st.caption(f"Top 5 per role by picks, from {chk['picks'] // 2:,} complete drafts. Slot order checked: {chk['match']:.0f}% of picks match their hero's usual role. "
-                   "● Low / ●● Medium / ●●● High sample.")
+                   "Win % on fewer than 10 picks is a hint, not a fact.")
     else:
         st.caption("Top 5 per role by picks. Slot order could not be checked (no hero_data.py): this assumes picks are listed EXP, Jungle, Mid, Gold, Roam.")
 
