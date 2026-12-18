@@ -254,3 +254,34 @@ def meta_change(df, n_days=7):
     t["Δ Presence"] = t["Presence %"] - t["Presence % before"]
     t["Δ Win %"] = t["Win %"] - t["Win % before"]
     return t, info
+
+
+def role_meta(df, roles, profiles, top=5, min_match=60.0):
+    """Heroes per role slot (pick order = EXP/Jungle/Mid/Gold/Roam) from games with a complete 5-hero draft on a side.
+    Also checks the slot order: the share of picks (heroes that have a profile) whose primary role matches their slot.
+    Returns (tables {role: DataFrame}, check {"status": ok|low|unverified, "match": %, "per_role": {role: %}, "picks": n}).
+    status 'low' = slot order does not look like roles: the tables are then empty."""
+    parts = []
+    for s in ("blue", "red"):
+        lst = df[f"{s}_picks"]
+        ok = lst.str.len() == 5
+        for k, r in enumerate(roles):
+            parts.append(pd.DataFrame({"role": r, "hero": lst[ok].str[k], "win": (df.winner[ok] == s).astype(int)}))
+    L = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["role", "hero", "win"])
+    check = {"status": "unverified", "match": float("nan"), "per_role": {}, "picks": len(L)}
+    if profiles and len(L):
+        known = L[L.hero.isin(profiles)]
+        if len(known):
+            fit = known.apply(lambda x: any(p.get("primary_role") == x.role for p in profiles[x.hero]), axis=1)
+            per = fit.groupby(known.role).mean() * 100
+            check.update(match=float(fit.mean() * 100), per_role={r: float(per.get(r, float("nan"))) for r in roles})
+            check["status"] = "ok" if check["match"] >= min_match else "low"
+    tabs = {}
+    if check["status"] != "low":
+        for r in roles:
+            g = L[L.role == r].groupby("hero").win.agg(Picks="size", Wins="sum").reset_index()
+            g["Win %"] = g.Wins / g.Picks * 100
+            g["Share %"] = g.Picks / max(int((L.role == r).sum()), 1) * 100
+            g["Sample"] = g.Picks.map(reliability)
+            tabs[r] = g.sort_values(["Picks", "Win %"], ascending=False).head(top).rename(columns={"hero": "Hero"}).drop(columns="Wins").reset_index(drop=True)
+    return tabs, check

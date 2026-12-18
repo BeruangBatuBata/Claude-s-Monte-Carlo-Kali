@@ -306,6 +306,7 @@ def _series_blocks():
     ms = [m for m in matches if m.get("tournament", "Unknown") == focus]
     _block("Match center", f"{focus} · all stages · times in {TZL}", lambda: _match_center(ms), ("playoff", "Open Playoff Odds →"))
     _block("Standings and odds", f"{focus} · regular stages", lambda: _standings(matches, focus, ms), ("playoff", "Run your own scenarios →"))
+    _block("Team power ranking", f"{focus} · all stages · times in {TZL}", lambda: _power_ranking(ms), ("playoff", "Open Playoff Odds →"))
 
 
 def _meta_changes():
@@ -330,6 +331,67 @@ def _meta_changes():
     c2.dataframe(fall[["Hero", "Presence %", "Δ Presence", "Sample"]], hide_index=True, width="stretch", column_config=cfg)
 
 
+def _power_ranking(ms):
+    t = pm.power_table(ms, tz=TZ)
+    if t.empty:
+        st.info("No finished series yet for this tournament.")
+        return
+    t = t.assign(Sample=t.Games.map(core.reliability)).drop(columns=["Games"])
+    st.dataframe(t, hide_index=True, width="stretch", column_config={
+        "Strength %": st.column_config.ProgressColumn("Strength %", format="%.1f%%", min_value=0, max_value=100,
+                                                      help="Smoothed game win rate: the strength the simulator and the match odds use."),
+        "Game win %": st.column_config.NumberColumn("Game win %", format="%.1f%%")})
+    st.caption("Strength = game win rate pulled toward 50% (as if every team had 3 extra wins and 3 extra losses), so a team with few games stays near the middle. "
+               "It does not adjust for who a team has played. Sample = games played. Form = last 5 series, newest on the right.")
+
+
+def _hero_map():
+    s = core.hero_stats(df)
+    mn = st.slider("Minimum picks", 1, 30, 5, key="hm_min", help="Heroes with fewer picks are hidden: their win rate is mostly noise.")
+    t = s[(s.Picks >= mn) & s["Win %"].notna()]
+    if t.empty:
+        st.info("No hero reaches the minimum picks in the selected data.")
+        return
+    top = t.nlargest(10, "Presence %")
+    base = alt.Chart(t).encode(
+        x=alt.X("Presence %:Q", title="Presence % (pick + ban, share of games)"),
+        y=alt.Y("Win %:Q", title="Win %", scale=alt.Scale(zero=False)))
+    pts = base.mark_circle(opacity=.75).encode(
+        size=alt.Size("Picks:Q", legend=alt.Legend(orient="bottom"), scale=alt.Scale(range=[40, 600])),
+        color=alt.Color("Sample:N", sort=["● Low", "●● Medium", "●●● High"],
+                        scale=alt.Scale(domain=["● Low", "●● Medium", "●●● High"], range=["#9AA3B5", "#6C8CFF", "#2E5BFF"]),
+                        legend=alt.Legend(orient="bottom")),
+        tooltip=["Hero", alt.Tooltip("Presence %:Q", format=".1f"), alt.Tooltip("Pick %:Q", format=".1f"), alt.Tooltip("Ban %:Q", format=".1f"),
+                 alt.Tooltip("Win %:Q", format=".1f"), alt.Tooltip("Win % 95% CI:N", title="Win % 95% CI"), "Picks", "Sample"])
+    labels = alt.Chart(top).mark_text(dy=-12, fontSize=11).encode(x="Presence %:Q", y="Win %:Q", text="Hero:N")
+    rule = alt.Chart(pd.DataFrame({"y": [50]})).mark_rule(strokeDash=[4, 4], color="#888").encode(y="y:Q")
+    st.altair_chart((rule + pts + labels).properties(height=420), width="stretch")
+    st.caption(f"{len(t)} heroes with at least {mn} picks. Top right: contested and winning. Top left: winning but rarely used. "
+               "Bottom right: popular but losing. Bubble size = picks; colour = sample size (grey = low, treat with care). Labels mark the 10 most contested heroes.")
+
+
+def _role_meta():
+    tabs, chk = core.role_meta(df, dm.ROLES, dm.HERO_PROFILES)
+    if chk["status"] == "low":
+        st.warning(f"Pick order does not look like roles in this data: only {chk['match']:.0f}% of picks match their hero's usual role, "
+                   "so the role view is hidden rather than shown wrong.")
+        return
+    if not chk["picks"]:
+        st.info("No games with a complete 5-hero draft in the selected data.")
+        return
+    cols = st.columns(len(dm.ROLES))
+    for col, r in zip(cols, dm.ROLES):
+        col.markdown(f"**{r}**")
+        t = tabs[r].assign(Sample=tabs[r].Sample.str.split().str[0])
+        col.dataframe(t[["Hero", "Picks", "Win %", "Sample"]], hide_index=True, width="stretch",
+                      column_config={"Win %": st.column_config.NumberColumn("Win %", format="%.0f%%")})
+    if chk["status"] == "ok":
+        st.caption(f"Top 5 per role by picks, from {chk['picks'] // 2:,} complete drafts. Slot order checked: {chk['match']:.0f}% of picks match their hero's usual role. "
+                   "● Low / ●● Medium / ●●● High sample.")
+    else:
+        st.caption("Top 5 per role by picks. Slot order could not be checked (no hero_data.py): this assumes picks are listed EXP, Jungle, Mid, Gold, Roam.")
+
+
 def overview():
     c1, c2 = st.columns([1, 5], vertical_alignment="center")
     if os.path.exists("beruangbatubata.png"):
@@ -343,6 +405,8 @@ def overview():
                     "become data storytellers. Let's explore the real meta together.")
     _series_blocks()
     _block("Meta changes", "Selected data (sidebar filters apply)", _meta_changes, ("hero", "Open Hero Statistics →"))
+    _block("Hero map", "Selected data (sidebar filters apply)", _hero_map, ("hero", "Open Hero Statistics →"))
+    _block("Role meta", "Selected data (sidebar filters apply)", _role_meta, ("hero", "Open Hero Statistics →"))
     _meta_snapshot()
 
 

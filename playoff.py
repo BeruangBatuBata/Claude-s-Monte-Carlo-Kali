@@ -247,6 +247,23 @@ def ratings(teams, played):
     return dict(zip(teams, ((GW + 3) / (GW + GL + 6)).tolist()))
 
 
+def power_table(ms, tz="UTC", n_form=5):
+    """Power ranking for one tournament's raw matches: smoothed game win rate (same strength model as the simulator),
+    series and game records, and recent form. Not adjusted for schedule strength. Pure function (no UI)."""
+    teams, played, _, _, _ = split_matches(ms)
+    if not teams or not played:
+        return pd.DataFrame(columns=["Rank", "Team", "Strength %", "Series (W-L)", "Games (W-L)", "Game win %", "Form", "Games"])
+    teams = sorted(teams)
+    _, W, L, GW, GL, _ = _base(teams, played)
+    rt, form = ratings(teams, played), recent_form(ms, n_form, tz)
+    rows = [{"Team": t, "Strength %": rt[t] * 100, "Series (W-L)": f"{W[i]}-{L[i]}", "Games (W-L)": f"{GW[i]}-{GL[i]}",
+             "Game win %": GW[i] / (GW[i] + GL[i]) * 100 if GW[i] + GL[i] else float("nan"), "Form": form.get(t, ""),
+             "Games": int(GW[i] + GL[i])} for i, t in enumerate(teams) if GW[i] + GL[i]]
+    t = pd.DataFrame(rows).sort_values(["Strength %", "Games"], ascending=False).reset_index(drop=True)
+    t.insert(0, "Rank", range(1, len(t) + 1))
+    return t
+
+
 def series_odds(ra, rb, bo=3, mode="strength"):
     """{'A': P(A wins), 'draw': P(draw), 'B': P(B wins)} for one series from the two team ratings (log5)."""
     p = .5 if mode == "even" else ra * (1 - rb) / (ra * (1 - rb) + rb * (1 - ra))
