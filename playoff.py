@@ -609,8 +609,9 @@ def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC", 
             continue
         use_saved = saved and (not cfg.get("stages") or stage in cfg["stages"])
         sinfo = (standings or {}).get(stage)
-        gs = (cfg.get("groups") or pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms))) if (use_saved and cfg["format"] == "groups") else \
-            ({} if use_saved else pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms)))
+        idle = set(teams) - {t for a, b, *_ in full for t in (a, b)}  # no finished series yet
+        gs = (cfg.get("groups") or pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms), may_miss=idle)) if (use_saved and cfg["format"] == "groups") else \
+            ({} if use_saved else pick_groups(teams, (sinfo or {}).get("groups"), auto_groups(ms), may_miss=idle))
         groups = {g: [t for t in ts if t in teams] for g, ts in gs.items()} if gs else {"All": teams}
         if use_saved:
             brackets, source = cfg["brackets"], "saved configuration"
@@ -625,7 +626,7 @@ def overview_tables(matches, tournament, n_sim=2000, mode="strength", tz="UTC", 
         chk = check_order(cur, (sinfo or {}).get("orders")) if rules else None
         out.append({"stage": stage, "groups": gs, "cur": cur, "res": res, "brackets": brackets, "source": source, "finished": not unplayed,
                     "tiebreakers": (sinfo or {}).get("tiebreakers") or [], "consistent": (sinfo or {}).get("consistent", True),
-                    "league_rules": lr, "order_check": chk})
+                    "league_rules": lr, "order_check": chk, "left_out": ungrouped(teams, groups) if gs else []})
     return out
 
 
@@ -721,15 +722,23 @@ def _group_name(t):
     return f"Group {chr(65 + int(t.get('standingsindex') or 0) % 26)}"
 
 
-def pick_groups(teams, *candidates):
-    """First candidate grouping with 2+ groups that covers every team exactly once; {} if none does."""
+def pick_groups(teams, *candidates, may_miss=()):
+    """First candidate grouping with 2+ groups that covers every team exactly once; {} if none does.
+    Teams in `may_miss` (e.g. teams with no played series: placeholders, name variants) may be absent from the groups."""
+    need = set(teams) - set(may_miss)
     for gs in candidates:
         if not gs or len(gs) < 2:
             continue
         seen = [x for ts in gs.values() for x in ts]
-        if set(teams) <= set(seen) and len(seen) == len(set(seen)):
+        if need <= set(seen) and len(seen) == len(set(seen)):
             return gs
     return {}
+
+
+def ungrouped(teams, groups):
+    """Teams of the stage that no group lists (only possible for teams that have not played)."""
+    seen = {t for ts in (groups or {}).values() for t in ts}
+    return sorted(set(teams) - seen) if groups else []
 
 
 def standings_info(data):

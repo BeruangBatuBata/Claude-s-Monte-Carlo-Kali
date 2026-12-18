@@ -247,6 +247,11 @@ def _match_center(ms):
             st.caption("No finished series yet.")
 
 
+def _left_out_caption(td):
+    if td.get("left_out"):
+        st.caption("Not in any Liquipedia group yet and left out (no series played): " + ", ".join(td["left_out"]) + ".")
+
+
 def _rules_caption(td):
     """What ranking rules the odds are based on: the league's own (points rule + tie-break order) or the generic fallback."""
     lr, tb = td.get("league_rules"), td.get("tiebreakers") or []
@@ -303,6 +308,7 @@ def _standings(matches, focus, ms):
             st.caption(f"Brackets {td['source']}. Verify them on the Playoff Odds page.")
         if not td.get("consistent", True):
             st.caption("The groups have different advancement rules; the most common one is used for the bracket odds.")
+        _left_out_caption(td)
         _rules_caption(td)
         if td["finished"]:
             st.caption("All series in this stage are finished: the standings are final.")
@@ -735,7 +741,8 @@ def playoff():
     fmts = {"single_table": "Single table", "groups": "Groups"}
     saved = pm.has_config(tour)
     _gs_std, _gs_sec = (s_one or {}).get("groups"), pm.auto_groups(ms)
-    auto_g = pm.pick_groups(teams, _gs_std, _gs_sec)  # a grouping is only used if it covers every team exactly once
+    _idle = set(teams) - {t for _a, _b, *_r in full for t in (_a, _b)}  # teams without a finished series
+    auto_g = pm.pick_groups(teams, _gs_std, _gs_sec, may_miss=_idle)  # a grouping is only used if it covers every team (teams with no played series may be missing)
     g_src = "the Liquipedia standings" if (auto_g and auto_g is _gs_std) else "the match data (section field)"
     fmt_default = cfg["format"] if saved and cfg["format"] in fmts else ("groups" if auto_g else "single_table")
     fmt = st.segmented_control("Format", list(fmts), format_func=fmts.get, default=fmt_default) or "single_table"
@@ -746,11 +753,16 @@ def playoff():
     groups = {"All": teams}
     if fmt == "groups":
         g0 = {t: g for g, ts in cfg["groups"].items() for t in ts} or {t: g for g, ts in auto_g.items() for t in ts}  # saved config, else groups from Liquipedia standings or match sections
-        ge = st.data_editor(pd.DataFrame({"Team": teams, "Group": [g0.get(t, "A") for t in teams]}), hide_index=True,
+        miss = [t for t in teams if t not in g0]
+        ge = st.data_editor(pd.DataFrame({"Team": teams, "Group": [g0.get(t, "—" if g0 else "A") for t in teams]}), hide_index=True,
                             disabled=["Team"], key=f"grp_{tour}_{_h(g0)}", width="stretch")
         groups = {}
         for t, g in zip(ge.Team, ge.Group):
-            groups.setdefault(str(g), []).append(t)
+            if str(g).strip() not in ("—", "-", ""):
+                groups.setdefault(str(g), []).append(t)
+        if miss and g0:
+            st.caption("Not in any Liquipedia group and left out of the simulation: " + ", ".join(miss)
+                       + ". If they belong in a group, type its name in the Group column.")
     br0 = cfg["brackets"]
     if not saved and s_one and s_one["brackets"]:
         br0 = s_one["brackets"]
