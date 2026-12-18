@@ -285,3 +285,27 @@ def role_meta(df, roles, profiles, top=5, min_match=60.0):
             g["Sample"] = g.Picks.map(reliability)
             tabs[r] = g.sort_values(["Picks", "Win %"], ascending=False).head(top).rename(columns={"hero": "Hero"}).drop(columns="Wins").reset_index(drop=True)
     return tabs, check
+
+
+def hero_highlights(t, info, min_picks=10, min_win_picks=10, rise=5.0, fall=5.0, win_hi=58.0):
+    """Plain-language hero findings from a meta_change table (selected data). Returns [(icon, text)], at most 4 lines.
+    Sample rules: presence rises need >= min_picks (10 = Medium sample) picks now; win-rate lines need >= min_win_picks picks; fallers need >= 8% presence before."""
+    out = []
+    if t is None or t.empty or not info.get("prev_games"):
+        return out
+    r = t[(t.Picks >= min_picks) & (t["Δ Presence"] >= rise)].nlargest(1, "Δ Presence")
+    for _, x in r.iterrows():
+        out.append(("🔥", f"**{x.Hero}** is on the rise: presence {x['Presence % before']:.0f}% → {x['Presence %']:.0f}% "
+                          f"over the last {info['cur_games']} games ({x.Picks} picks, {x.Sample.split()[-1]} sample)."))
+    f = t[(t["Presence % before"] >= 8) & (t["Δ Presence"] <= -fall)].nsmallest(1, "Δ Presence")
+    for _, x in f.iterrows():
+        out.append(("📉", f"**{x.Hero}** is fading: presence {x['Presence % before']:.0f}% → {x['Presence %']:.0f}%."))
+    w = t[(t.Picks >= min_win_picks) & t["Win %"].notna()]
+    if not w.empty:
+        x = w.loc[w["Win %"].idxmax()]
+        if x["Win %"] >= win_hi:
+            out.append(("🏆", f"**{x.Hero}** is winning: {x['Win %']:.0f}% win rate in {x.Picks} picks ({x.Sample.split()[-1]} sample)."))
+        y = w.loc[w["Win %"].idxmin()]
+        if 100 - y["Win %"] >= win_hi:
+            out.append(("⚠️", f"**{y.Hero}** is struggling: {y['Win %']:.0f}% win rate in {y.Picks} picks ({y.Sample.split()[-1]} sample)."))
+    return out

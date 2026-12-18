@@ -264,6 +264,38 @@ def power_table(ms, tz="UTC", n_form=5):
     return t
 
 
+def team_highlights(ms, tz="UTC", now=None, min_games=6, streak=3):
+    """Plain-language team findings for one tournament's raw matches. Returns [(icon, text)], at most 5 lines.
+    Streaks need >= `streak` series; strength and odds lines need >= `min_games` games for the teams involved."""
+    out = []
+    ser = _finished_series(ms, tz)
+    run = {}
+    for _, a, b, _, _, w, _ in ser:  # current streak per team: +n wins / -n losses
+        for tm, won in ((a, w == 1), (b, w == 2)):
+            v = run.get(tm, 0)
+            run[tm] = (v + 1 if v > 0 else 1) if won else (v - 1 if v < 0 else -1)
+    hot = sorted((t for t, v in run.items() if v >= streak), key=lambda t: -run[t])[:2]
+    cold = sorted((t for t, v in run.items() if v <= -streak), key=lambda t: run[t])[:1]
+    out += [("🔥", f"**{t}** has won {run[t]} series in a row.") for t in hot]
+    out += [("🥶", f"**{t}** has lost {-run[t]} series in a row.") for t in cold]
+    pt = power_table(ms, tz)
+    if len(pt) >= 2 and pt.Games.iloc[0] >= min_games:
+        a, b = pt.iloc[0], pt.iloc[1]
+        out.append(("👑", f"**{a.Team}** leads the strength ranking at {a['Strength %']:.0f}% ({a.Games} games), ahead of {b.Team} ({b['Strength %']:.0f}%)."))
+    up, _ = match_center(ms, n_up=50, now=now, tz=tz)
+    up = up[up["Games (min)"] >= min_games] if len(up) else up
+    if len(up):
+        fav = up.assign(_p=up[["A wins %", "B wins %"]].max(axis=1)).sort_values("_p", ascending=False).iloc[0]
+        if fav._p >= 65:
+            w_, l_ = (fav["Team A"], fav["Team B"]) if fav["A wins %"] >= fav["B wins %"] else (fav["Team B"], fav["Team A"])
+            out.append(("🎯", f"Biggest favourite coming up: **{w_}** over {l_} at {fav._p:.0f}% ({fav.When})."))
+        gap = (up["A wins %"] - up["B wins %"]).abs()
+        tos = up.loc[gap.idxmin()]
+        if gap.min() <= 10:
+            out.append(("⚖️", f"Closest call coming up: **{tos['Team A']}** vs **{tos['Team B']}**, {tos['A wins %']:.0f}% to {tos['B wins %']:.0f}% ({tos.When})."))
+    return out
+
+
 def series_odds(ra, rb, bo=3, mode="strength"):
     """{'A': P(A wins), 'draw': P(draw), 'B': P(B wins)} for one series from the two team ratings (log5)."""
     p = .5 if mode == "even" else ra * (1 - rb) / (ra * (1 - rb) + rb * (1 - ra))

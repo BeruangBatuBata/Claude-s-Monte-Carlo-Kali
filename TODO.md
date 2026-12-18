@@ -17,7 +17,7 @@
   (`simulate_groups`, `overview_odds`, `ratings`, `series_odds`, stage helpers) for the overview page
 
 ## Overview page (audience: people following the competitive scene)
-Built: focus-tournament selector, Match center (1), Meta changes (2), Standings + odds (3), Hero map (4), Team power ranking (5), Role meta (6). Remaining: auto highlights (7).
+Built: focus-tournament selector, Match center (1), Meta changes (2), Standings + odds (3), Hero map (4), Team power ranking (5), Role meta (6). Auto highlights (7) built. Overview blocks are complete.
 Principles: one focus tournament chosen at the top (default: latest live); each block states its scope; short blocks with
 "see all" links to the detail pages; blocks are independent (one failing must not break the others).
 1. DONE Match center: upcoming series with win odds (from `series_odds`) and each team's last results
@@ -26,7 +26,7 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 4. DONE Hero map: presence vs win rate scatter (min-picks slider, colour = sample size). Chart spec not yet seen in the real app
 5. DONE Team power ranking (`pm.power_table`: smoothed strength, series/game record, form; no schedule-strength adjustment)
 6. DONE Role meta (`core.role_meta`): top 5 per slot; verifies slot order against HERO_PROFILES at runtime (hidden if < 60% match, caveat if hero_data.py is missing). Real slot order still unconfirmed on real data: check the caption percentage
-7. Auto highlights (threshold rules; must respect the small-sample limits)
+7. DONE Auto highlights: `pm.team_highlights` (streaks of 3+, strength leader, biggest favourite, closest call; needs 6+ games) and `core.hero_highlights` (rise/fade/win rate; rise and win lines need 10+ picks). Rule-based, thresholds are function arguments. Playoff-race lines not included
 
 ## Still open
 - Use the league's own points rule (e.g. 3 per match win) and tie-break order in the simulator; today they are only displayed (simulator: series wins → game difference → head-to-head → random)

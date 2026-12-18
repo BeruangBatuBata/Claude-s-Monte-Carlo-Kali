@@ -392,6 +392,28 @@ def _role_meta():
         st.caption("Top 5 per role by picks. Slot order could not be checked (no hero_data.py): this assumes picks are listed EXP, Jungle, Mid, Gold, Roam.")
 
 
+def _highlights():
+    matches, focus = st.session_state.get("matches"), st.session_state.get("focus_tournament")
+    team = []
+    if matches and focus:
+        team = pm.team_highlights([m for m in matches if m.get("tournament", "Unknown") == focus], tz=TZ)
+    t, info = core.meta_change(df, 7)
+    hero = core.hero_highlights(t, info)
+    if not team and not hero:
+        st.info("Nothing stands out yet: highlights need enough games (streaks of 3+ series, heroes with 5-10+ picks).")
+        return
+    l, r = st.columns(2)
+    for col, title, cap, items in ((l, "Teams", focus or "", team), (r, "Heroes", "last 7 match days vs the 7 before · selected data", hero)):
+        with col.container(border=True):
+            st.markdown(f"**{title}**")
+            st.caption(cap)
+            for icon, text in items:
+                st.markdown(f"{icon} {text}")
+            if not items:
+                st.caption("Nothing stands out.")
+    st.caption("Highlights are rule-based and only appear when the sample is big enough. Treat Low and Medium samples as hints, not facts.")
+
+
 def overview():
     c1, c2 = st.columns([1, 5], vertical_alignment="center")
     if os.path.exists("beruangbatubata.png"):
@@ -407,6 +429,7 @@ def overview():
     _block("Meta changes", "Selected data (sidebar filters apply)", _meta_changes, ("hero", "Open Hero Statistics →"))
     _block("Hero map", "Selected data (sidebar filters apply)", _hero_map, ("hero", "Open Hero Statistics →"))
     _block("Role meta", "Selected data (sidebar filters apply)", _role_meta, ("hero", "Open Hero Statistics →"))
+    _block("Auto highlights", "What stands out right now", _highlights)
     _meta_snapshot()
 
 
