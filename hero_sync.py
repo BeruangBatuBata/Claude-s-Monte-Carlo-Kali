@@ -51,6 +51,19 @@ def draft_entries(df, known, roles=ROLES, min_picks=3, min_share=.2):
     return new, variants
 
 
+def data_fingerprint(data_dir="data"):
+    """Cheap fingerprint (names, sizes, modification times) of the cached tournament snapshots: changes whenever data is added or refreshed."""
+    out = []
+    for f in sorted(glob.glob(os.path.join(data_dir, "*.json"))):
+        if not os.path.basename(f).startswith(_SKIP):
+            try:
+                st_ = os.stat(f)
+                out.append((os.path.basename(f), st_.st_size, st_.st_mtime_ns))
+            except OSError:
+                pass
+    return tuple(out)
+
+
 def snippet(new):
     """Paste-ready lines for hero_data.py: (HERO_PROFILES lines, HERO_DAMAGE_TYPE lines) with empty tags and damage type to fill in."""
     prof, dmg = [], []

@@ -60,13 +60,14 @@ class Featurizer:
                  + [f"{s}_{t}_count" for s in ("blue", "red") for t in self.tags])
         self.idx, self.n = {n: i for i, n in enumerate(names)}, len(names)
 
-    def vec(self, state, use_team=True):
-        x = np.zeros(self.n)
+    def row(self, state, use_team=True):
+        """{feature index: value} for one draft state (sparse)."""
+        out = {}
 
         def put(key, val):
             i = self.idx.get(key)
             if i is not None:
-                x[i] = val
+                out[i] = val
         for s, sg in (("blue", 1), ("red", -1)):
             d = state[s]
             for r, h in d["picks"].items():
@@ -77,7 +78,24 @@ class Featurizer:
                 put(d["team"], sg)
             for t, c in team_tags(d["picks"]).items():
                 put(f"{s}_{t}_count", c)
+        return out
+
+    def vec(self, state, use_team=True):
+        x = np.zeros(self.n)
+        for i, v in self.row(state, use_team).items():
+            x[i] = v
         return x
+
+    def matrix(self, states, use_team=True):
+        """Sparse (CSR) feature matrix for many draft states: a dense one would be hundreds of MB for all games."""
+        from scipy.sparse import csr_matrix
+        ind, dat, ptr = [], [], [0]
+        for s in states:
+            r = self.row(s, use_team)
+            ind += list(r)
+            dat += list(r.values())
+            ptr.append(len(ind))
+        return csr_matrix((np.array(dat, dtype=np.float32), np.array(ind, dtype=np.int32), np.array(ptr)), shape=(len(ptr) - 1, self.n))
 
 
 def _state(r):
@@ -85,22 +103,66 @@ def _state(r):
             "red": {"picks": dict(zip(ROLES, r.red_picks)), "bans": r.red_bans, "team": r.red}}
 
 
-def train(df):
-    """Latih XGBoost & regresi logistik, validasi silang, pakai yang terbaik. Return (feat, model, acc, nama)."""
-    d = df[(df.blue_picks.str.len() == 5) & (df.red_picks.str.len() == 5)]
-    if len(d) < 50:
-        raise ValueError("Need at least 50 games with 5 picks per side to train the model.")
+def sample_weights(dates, half_life=None):
+    """Recency weights: a game `half_life` days older than the newest counts half as much (floor 2%). None = equal weights."""
+    if not half_life:
+        return np.ones(len(dates))
+    age = (dates.max() - dates).dt.total_seconds().values / 86400
+    return np.maximum(0.5 ** (age / float(half_life)), 0.02)
+
+
+def _models():
+    ms = {"Logistic": LogisticRegression(C=0.3, max_iter=1000)}
+    if XGBClassifier:
+        ms["XGBoost"] = XGBClassifier(n_estimators=200, max_depth=4, learning_rate=0.05, subsample=0.8, colsample_bytree=0.8, eval_metric="logloss")
+    return ms
+
+
+def _scores(y, p):
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return {"Accuracy": float(((p >= .5) == y).mean()), "Log loss": float(-(y * np.log(p) + (1 - y) * np.log(1 - p)).mean()),
+            "Brier": float(((p - y) ** 2).mean())}
+
+
+def fit(df, half_life=120.0, test_frac=0.2, min_games=100):
+    """Train on `df` (games table). Older games train, the newest `test_frac` test (time split, like predicting the future);
+    the best model (lowest test log loss) is refit on everything. Returns a dict: f, model, name, metrics (table incl. baseline),
+    calibration (table), counts and dates. Games are weighted by recency (`half_life` days; None = equal)."""
+    d = df[(df.blue_picks.str.len() == 5) & (df.red_picks.str.len() == 5)].sort_values("date", kind="stable").reset_index(drop=True)
+    if len(d) < min_games:
+        raise ValueError(f"Need at least {min_games} games with 5 picks per side to train and test the model (found {len(d)}).")
     heroes = sorted({h for c in ("blue_picks", "red_picks") for l in d[c] for h in l})
     f = Featurizer(heroes, sorted(set(d.blue) | set(d.red)))
-    X = np.array([f.vec(_state(r)) for r in d.itertuples()])
+    X = f.matrix([_state(r) for r in d.itertuples()])
     y = (d.winner == "blue").astype(int).values
-    models = {"Logistic": LogisticRegression(C=0.3, max_iter=1000)}
-    if XGBClassifier:
-        models["XGBoost"] = XGBClassifier(n_estimators=200, max_depth=4, learning_rate=0.05,
-                                          subsample=0.8, colsample_bytree=0.8, eval_metric="logloss")
-    acc = {k: float(cross_val_score(m, X, y, cv=5).mean()) for k, m in models.items()}
-    best = max(acc, key=acc.get)
-    return f, models[best].fit(X, y), acc, best
+    w = sample_weights(d.date, half_life)
+    cut = int(len(d) * (1 - test_frac))
+    if cut < 50 or len(d) - cut < 20 or len(set(y[:cut])) < 2:
+        raise ValueError("Not enough games (or only one winner side) for a train/test split; select more data.")
+    rows, fitted = [], {}
+    base_p = float(np.average(y[:cut], weights=w[:cut]))
+    rows.append({"Model": "Baseline (always blue win rate)", **_scores(y[cut:], np.full(len(y) - cut, base_p))})
+    for name, m in _models().items():
+        m.fit(X[:cut], y[:cut], sample_weight=w[:cut])
+        fitted[name] = m
+        rows.append({"Model": name, **_scores(y[cut:], m.predict_proba(X[cut:])[:, 1])})
+    metrics = pd.DataFrame(rows)
+    best = metrics[metrics.Model.isin(fitted)].sort_values("Log loss").Model.iloc[0]
+    p_test = fitted[best].predict_proba(X[cut:])[:, 1]
+    cal = pd.DataFrame({"p": p_test, "y": y[cut:]})
+    cal["bin"] = pd.qcut(cal.p, 5, duplicates="drop")
+    cal = cal.groupby("bin", observed=True).agg(**{"Predicted %": ("p", "mean"), "Actual %": ("y", "mean"), "Games": ("y", "size")}).reset_index(drop=True)
+    cal[["Predicted %", "Actual %"]] *= 100
+    model = _models()[best].fit(X, y, sample_weight=w)
+    return {"f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "n_all": len(d), "n_train": cut, "n_test": len(d) - cut,
+            "date_min": d.date.min(), "date_max": d.date.max(), "test_from": d.date.iloc[cut], "half_life": half_life,
+            "baseline_p": base_p, "acc": {r["Model"]: r["Accuracy"] for r in rows}}
+
+
+def train(df):
+    """Old interface: (featurizer, model, {model: accuracy}, best name). Use fit() for the full result."""
+    r = fit(df, half_life=None, min_games=50)
+    return r["f"], r["model"], {k: v for k, v in r["acc"].items() if k in _models()}, r["name"]
 
 
 def p_blue(f, model, state, use_team=True):
@@ -123,8 +185,8 @@ def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True):
     for h, r in cands:
         s = copy.deepcopy(state)
         s[tgt]["picks"][r] = h
-        X.append(f.vec(s))
-    pb = model.predict_proba(np.array(X))[:, 1]
+        X.append(s)
+    pb = model.predict_proba(f.matrix(X))[:, 1]
     d = pd.DataFrame(cands, columns=["Hero", "Role"])
     d["p"] = (pb if side == "blue" else 1 - pb) * 100
     if phase == "PICK":

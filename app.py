@@ -1,6 +1,6 @@
 import hashlib, json, os, zoneinfo
 import altair as alt, pandas as pd, streamlit as st
-import core, loader
+import core, hero_sync, loader
 import draft as dm
 import parsing
 import playoff as pm
@@ -185,7 +185,7 @@ GUIDE = """
 
 **3. Playoff Odds.** Choose a tournament and stages, set the format (single table/groups) and the brackets, then run the simulation. Move the *Simulation time point* back to see mid-season odds, and change series results under *Scenarios* to test what-ifs.
 
-**4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions. The model is trained automatically on the selected data.
+**4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
 
 Dates and times use the time zone chosen in the sidebar (your browser's by default).
 """
@@ -614,29 +614,71 @@ def synergy():
         st.dataframe(p, hide_index=True, width="stretch", column_config=cfg)
 
 
-@st.cache_resource(show_spinner="Training draft model…", hash_funcs={pd.DataFrame: core._dfkey})
-def _train(d):
-    return dm.train(d)
+@st.cache_resource(show_spinner="Training on all cached tournaments… (once per data update; this can take a minute)")
+def _fit_auto(fingerprint, half_life):
+    return dm.fit(core.cached_games("data"), half_life)
+
+
+@st.cache_resource(show_spinner="Training on your selection…", hash_funcs={pd.DataFrame: core._dfkey})
+def _fit_sel(d, half_life):
+    return dm.fit(d, half_life)
+
+
+def _calib_chart(cal):
+    pts = alt.Chart(cal).mark_circle(size=130, color="#2E5BFF").encode(
+        x=alt.X("Predicted %:Q", scale=alt.Scale(domain=[0, 100])), y=alt.Y("Actual %:Q", scale=alt.Scale(domain=[0, 100])),
+        tooltip=[alt.Tooltip("Predicted %:Q", format=".0f"), alt.Tooltip("Actual %:Q", format=".0f"), "Games"])
+    diag = alt.Chart(pd.DataFrame({"x": [0, 100], "y": [0, 100]})).mark_line(strokeDash=[4, 4], color="#888").encode(x="x:Q", y="y:Q")
+    st.altair_chart((diag + pts).properties(height=260), width="stretch")
+
+
+def _reliability(res):
+    """Plain-language verdict + details on how well the model predicted the newest games it did not train on."""
+    m = res["metrics"].set_index("Model")
+    base, me = m.loc["Baseline (always blue win rate)"], m.loc[res["name"]]
+    gain = base["Log loss"] - me["Log loss"]
+    head = (f"Tested on the newest {res['n_test']:,} games (from {res['test_from']:%d %b %Y}), which it did not train on: "
+            f"**{me['Accuracy']:.1%}** correct vs **{base['Accuracy']:.1%}** for always guessing the usual winner side.")
+    if gain <= 0.002:
+        st.warning(head + " The model is **no better than that baseline**, so treat the probabilities as a rough guide, not a prediction.")
+    elif gain < 0.01:
+        st.info(head + " A slight edge only.")
+    else:
+        st.success(head)
+    with st.expander("How reliable is this model?"):
+        st.dataframe(res["metrics"], hide_index=True, width="stretch", column_config={
+            "Accuracy": st.column_config.NumberColumn(format="%.3f"), "Log loss": st.column_config.NumberColumn(format="%.3f", help="Lower is better; 0.693 = no information."),
+            "Brier": st.column_config.NumberColumn(format="%.3f", help="Lower is better; 0.25 = no information.")})
+        st.markdown("**Calibration.** Games are grouped by the probability the model gave blue. If it is well calibrated, each point lies on the dashed line "
+                    "(when it says 70%, blue wins about 70% of the time).")
+        _calib_chart(res["calibration"])
+        st.caption(f"Trained on {res['n_train']:,} older games, tested on {res['n_test']:,} newer ones, then refit on all {res['n_all']:,}. "
+                   + (f"Games count half as much for every {res['half_life']:.0f} days older." if res["half_life"] else "All games count equally."))
 
 
 def draft():
     st.title("Drafting Assistant")
-    ss = st.session_state
-    c1, c2 = st.columns([4, 1], vertical_alignment="center")
-    if c2.button("Retrain", help="Train the model on the current selection") or "draft_model" not in ss:
-        try:
-            ss["draft_model"] = (core._dfkey(df), len(df), _train(df))
-        except ValueError as e:
-            st.warning(str(e))
-            return
-    trained_key, n_trained, (f, model, acc, best) = ss["draft_model"]
-    if trained_key != core._dfkey(df):
-        c1.info(f"The model was trained on {n_trained:,} games from an earlier selection. Click **Retrain** to use the current {len(df):,} games.")
-    st.caption(" · ".join(f"{k}: {v:.1%}" for k, v in acc.items()) +
-               f" (cross-validated; using **{best}**; 50% = random guess)")
-    if acc[best] < 0.55:
-        st.warning(f"Model accuracy ({acc[best]:.1%}) is close to a coin flip. Treat the probabilities and suggestions as rough; "
-                   "select more tournaments or a longer time range for a stronger model.")
+    fp = hero_sync.data_fingerprint("data")
+    c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
+    modes = (["All cached tournaments"] if fp else []) + ["My current selection"]
+    mode = c1.segmented_control("Train on", modes, default=modes[0], key="draft_train_on",
+                                help="All cached tournaments: no need to choose anything, the model uses every game saved in the app's data folder and "
+                                     "trusts recent games more. My current selection: only the games from your sidebar filters.") or modes[0]
+    hl = c2.select_slider("Recent games count more", [30, 60, 120, 240, 0], value=120, key="draft_hl",
+                          format_func=lambda x: "Equal weight" if not x else f"Half-life {x} days",
+                          help="A game this many days older counts half as much. Shorter = follows the current meta more closely, but learns from fewer games.")
+    if c3.button("Retrain", help="Forget the trained model and train again"):
+        _fit_auto.clear()
+        _fit_sel.clear()
+    try:
+        res = _fit_auto(fp, hl or None) if mode == modes[0] and fp else _fit_sel(df, hl or None)
+    except ValueError as e:
+        st.warning(str(e))
+        return
+    f, model, best = res["f"], res["model"], res["name"]
+    st.caption(f"{best} model · trained on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
+               + (" · all cached tournaments" if mode == modes[0] and fp else " · your current selection"))
+    _reliability(res)
     miss = [h for h in f.heroes if h not in dm.CURATED_PROFILES]
     if not dm.CURATED_PROFILES:
         st.warning("hero_data.py not found: tags, composition notes and role limits are disabled.")

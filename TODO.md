@@ -43,3 +43,11 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 - Default selection when the URL is empty (nothing is loaded automatically today)
 
 - DONE hero_sync.py: draft profiles for heroes missing from hero_data.py (see HANDOFF 6b). Next: optional enrichment of class/damage type for new heroes from Liquipedia hero pages (needs one sample page to write the parser)
+
+## Drafting Assistant roadmap
+1. DONE auto training + honest evaluation (see HANDOFF 6c)
+2. Draft replay
+3. Opponent scouting report
+4. Explained suggestions (counters/synergy with sample sizes, team hero pool)
+5. Model upgrades (team rating, pair features)
+6. Real pick/ban order mode with undo

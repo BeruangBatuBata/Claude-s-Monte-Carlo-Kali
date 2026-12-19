@@ -309,3 +309,13 @@ def hero_highlights(t, info, min_picks=10, min_win_picks=10, rise=5.0, fall=5.0,
         if 100 - y["Win %"] >= win_hi:
             out.append(("⚠️", f"**{y.Hero}** is struggling: {y['Win %']:.0f}% win rate in {y.Picks} picks ({y.Sample.split()[-1]} sample)."))
     return out
+
+
+def cached_games(data_dir="data"):
+    """Every game in the cached tournament snapshots (data/*.json) as a games table; empty when there are none."""
+    import hero_sync
+    ms = hero_sync.load_matches(data_dir)
+    if not ms:
+        return pd.DataFrame(columns=COLS)
+    df = from_liquipedia(ms)
+    return prepare(df) if len(df) else pd.DataFrame(columns=COLS)
