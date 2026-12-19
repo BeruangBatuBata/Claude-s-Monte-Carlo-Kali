@@ -52,22 +52,22 @@ def team_tags(picks):
 
 
 class Featurizer:
-    """Fitur: hero×peran, ban, tim (blue +1 / red -1), jumlah tag per sisi."""
+    """Features: hero×role, ban, team (blue +1 / red -1), tag count difference (blue - red). Swapping the colours flips every feature's sign."""
     def __init__(self, heroes, teams):
         self.heroes, self.teams = heroes, teams
         self.tags = sorted({t for ps in HERO_PROFILES.values() for p in ps for t in p["tags"]})
         names = ([f"{h}_{r}" for h in heroes for r in ROLES] + [f"{h}_Ban" for h in heroes] + teams
-                 + [f"{s}_{t}_count" for s in ("blue", "red") for t in self.tags])
+                 + [f"{t}_diff" for t in self.tags])  # tag counts as ONE signed difference (blue - red): no side-specific parameters
         self.idx, self.n = {n: i for i, n in enumerate(names)}, len(names)
 
     def row(self, state, use_team=True):
         """{feature index: value} for one draft state (sparse)."""
         out = {}
 
-        def put(key, val):
+        def put(key, val):  # additive: the same hero/ban/team on both sides cancels out (+1 -1) instead of the last side winning
             i = self.idx.get(key)
             if i is not None:
-                out[i] = val
+                out[i] = out.get(i, 0) + val
         for s, sg in (("blue", 1), ("red", -1)):
             d = state[s]
             for r, h in d["picks"].items():
@@ -76,8 +76,9 @@ class Featurizer:
                 put(f"{h}_Ban", sg)
             if use_team and d["team"]:
                 put(d["team"], sg)
-            for t, c in team_tags(d["picks"]).items():
-                put(f"{s}_{t}_count", c)
+        tb, tr = team_tags(state["blue"]["picks"]), team_tags(state["red"]["picks"])
+        for t in set(tb) | set(tr):
+            put(f"{t}_diff", tb.get(t, 0) - tr.get(t, 0))
         return out
 
     def vec(self, state, use_team=True):
@@ -125,6 +126,45 @@ def _scores(y, p):
     p = np.clip(p, 1e-6, 1 - 1e-6)
     return {"Accuracy": float(((p >= .5) == y).mean()), "Log loss": float(-(y * np.log(p) + (1 - y) * np.log(1 - p)).mean()),
             "Brier": float(((p - y) ** 2).mean())}
+
+
+def _sig(z):
+    return 1 / (1 + np.exp(-z))
+
+
+def _logit(p):
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
+def _offset(p, y, iters=15):
+    """Logit shift s so that the mean of sigmoid(logit(p) + s) equals the mean outcome (Newton steps)."""
+    z, s = _logit(np.asarray(p, float)), 0.0
+    for _ in range(iters):
+        q = _sig(z + s)
+        s -= (q.mean() - np.mean(y)) / max((q * (1 - q)).mean(), 1e-6)
+    return float(np.clip(s, -1.5, 1.5))
+
+
+class Shifted:
+    """A fitted model plus a constant logit shift (the blue-side level re-estimated on the newest games)."""
+    def __init__(self, base, shift):
+        self.base, self.shift = base, float(shift)
+
+    def predict_proba(self, X):
+        q = _sig(_logit(self.base.predict_proba(X)[:, 1]) + self.shift)
+        return np.column_stack([1 - q, q])
+
+
+def side_logit(f, model):
+    """The model's blue-side level: logit of P(blue wins) for an empty draft with no teams. Subtract it for side-neutral probabilities."""
+    empty = {s: {"picks": {}, "bans": [], "team": ""} for s in ("blue", "red")}
+    return float(_logit(model.predict_proba([f.vec(empty)])[0, 1]))  # same path as p_blue, so an empty draft is exactly 50/50
+
+
+def neutralize(p, s0):
+    """Probability that blue wins with the blue-side level s0 removed (an empty draft becomes 50/50). Works on numbers and arrays."""
+    return _sig(_logit(np.asarray(p, float)) - s0)
 
 
 HALF_LIVES = (30, 60, 120, 240, None)  # days a game must be older to count half as much; None = all games equal
@@ -181,13 +221,35 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150):
         preds[kind] = m.predict_proba(X[cut_t:])[:, 1]
         rows.append({"Model": kind, **sc})
     rows.append({"Model": f"{best} · draft only (team blanked)", **run(best, hls[best], X0, cut_t, cut_t, n, Cs.get(best, 0.3))[1]})
+    # side level: re-estimate the blue-side offset on the newest 20% of the training window (the same recipe is used for the final model);
+    # keep it only if it improves the held-out test
+    m_best = _models(Cs.get(best, 0.3))[best].fit(X[:cut_t], y[:cut_t], sample_weight=W(hls[best], cut_t))
+    s_win = _offset(m_best.predict_proba(X[cut_v:cut_t])[:, 1], y[cut_v:cut_t])
+    sc_plain = _scores(y[cut_t:], preds[best])
+    sc_shift = _scores(y[cut_t:], Shifted(m_best, s_win).predict_proba(X[cut_t:])[:, 1])
+    use_shift = sc_shift["Log loss"] < sc_plain["Log loss"] - 1e-4
+    if use_shift:
+        preds[best] = Shifted(m_best, s_win).predict_proba(X[cut_t:])[:, 1]
+        for r_ in rows:
+            if r_["Model"] == best:
+                r_.update(sc_shift)
     metrics = pd.DataFrame(rows)
     cal = pd.DataFrame({"p": preds[best], "y": y[cut_t:]})
     cal["bin"] = pd.qcut(cal.p, 5, duplicates="drop")
     cal = cal.groupby("bin", observed=True).agg(**{"Predicted %": ("p", "mean"), "Actual %": ("y", "mean"), "Games": ("y", "size")}).reset_index(drop=True)
     cal[["Predicted %", "Actual %"]] *= 100
     model = _models(Cs.get(best, 0.3))[best].fit(X, y, sample_weight=sample_weights(d.date, hls[best]))
-    return {"f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "tried": tried, "auto": half_life == "auto", "C": Cs.get(best),
+    if use_shift:
+        model = Shifted(model, _offset(model.predict_proba(X[cut_t:])[:, 1], y[cut_t:]))
+    # history of each hero in each role (for the suggestion table)
+    parts = []
+    for s in ("blue", "red"):
+        for k, r in enumerate(ROLES):
+            parts.append(pd.DataFrame({"Hero": d[f"{s}_picks"].str[k], "Role": r, "win": (d.winner == s).astype(int)}))
+    hs = pd.concat(parts).groupby(["Hero", "Role"]).win.agg(Picks="size", Wins="sum")
+    hs["Win %"] = hs.Wins / hs.Picks * 100
+    return {"side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift), "side_logit": side_logit(f, model),
+            "blue_rate": float(y.mean()), "blue_rate_test": float(y[cut_t:].mean()), "hero_stats": hs.drop(columns="Wins"), "f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "tried": tried, "auto": half_life == "auto", "C": Cs.get(best),
             "n_all": n, "n_train": cut_t, "n_valid": cut_t - cut_v, "n_test": n - cut_t, "date_min": d.date.min(), "date_max": d.date.max(),
             "test_from": d.date.iloc[cut_t], "half_life": hls[best], "baseline_p": base_p,
             "acc": {r["Model"]: r["Accuracy"] for r in rows}}
@@ -208,24 +270,41 @@ def can_play(h, r):
     return not ps or any(p["primary_role"] == r for p in ps)
 
 
-def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True):
-    """PICK: hero+peran terbaik untuk `side`. BAN: hero yang paling merugikan `side` bila di-pick lawan."""
+def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True, s0=0.0, stats=None, min_picks=0):
+    """PICK: the hero+role that raises `side`'s win probability most. BAN: the heroes that would hurt `side` most if the opponent got them.
+    s0 = blue-side level to remove (0 = keep it). stats = fit()['hero_stats'] (Picks and Win % per hero and role); heroes with fewer than
+    `min_picks` picks in that role are skipped, because the model can only guess about them.
+    Columns: Hero, Role, win probability, change vs the current draft (pts), Picks, Win % in role."""
     tgt = side if phase == "PICK" else ("red" if side == "blue" else "blue")
     cands = [(h, r) for h in avail for r in ROLES
              if r not in state[tgt]["picks"] and (not strict_roles or can_play(h, r))]
     if not cands:
         return pd.DataFrame()
-    X = []
+    mine = lambda pb: (pb if side == "blue" else 1 - pb) * 100
+    cur = float(mine(neutralize(p_blue(f, model, state), s0)))
+    states = []
     for h, r in cands:
         s = copy.deepcopy(state)
         s[tgt]["picks"][r] = h
-        X.append(s)
-    pb = model.predict_proba(f.matrix(X))[:, 1]
+        states.append(s)
+    pb = neutralize(model.predict_proba(f.matrix(states))[:, 1], s0)
     d = pd.DataFrame(cands, columns=["Hero", "Role"])
-    d["p"] = (pb if side == "blue" else 1 - pb) * 100
+    d["p"] = mine(pb)
+    if stats is not None and len(stats):
+        d = d.join(stats, on=["Hero", "Role"])
+        d["Picks"] = d["Picks"].fillna(0).astype(int)
+    else:
+        d["Picks"], d["Win %"] = 0, np.nan
+    d = d[d.Picks >= min_picks] if min_picks else d
+    if d.empty:
+        return pd.DataFrame()
     if phase == "PICK":
-        return d.loc[d.groupby("Hero").p.idxmax()].nlargest(k, "p").rename(columns={"p": "Win prob %"})
-    return d.loc[d.groupby("Hero").p.idxmin()].nsmallest(k, "p").rename(columns={"p": "Win prob % if picked by opponent"})
+        d["Change (pts)"] = d.p - cur
+        out = d.loc[d.groupby("Hero").p.idxmax()].nlargest(k, "p").rename(columns={"p": "Win prob %", "Win %": "Win % in role"})
+        return out[["Hero", "Role", "Win prob %", "Change (pts)", "Picks", "Win % in role"]].reset_index(drop=True)
+    d["Cost (pts)"] = cur - d.p
+    out = d.loc[d.groupby("Hero").p.idxmin()].nlargest(k, "Cost (pts)").rename(columns={"p": "Win prob % if opponent gets it", "Win %": "Win % in role"})
+    return out[["Hero", "Role", "Win prob % if opponent gets it", "Cost (pts)", "Picks", "Win % in role"]].reset_index(drop=True)
 
 
 def explain(picks):

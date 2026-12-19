@@ -713,7 +713,14 @@ def draft():
                   for r in dm.ROLES}
             bans = st.multiselect("Ban", opts(f"{s}_bans"), max_selections=5, key=f"{s}_bans")
             state[s] = {"picks": {r: h for r, h in pk.items() if h}, "bans": bans, "team": team or ""}
-    p, q = dm.p_blue(f, model, state), dm.p_blue(f, model, state, use_team=False)
+    neutral = st.toggle("Side-neutral probabilities", value=True, key="draft_neutral",
+                        help="On: the blue-side advantage is removed, so an empty draft is 50/50 and the numbers show how strong one draft is against the other. "
+                             "Off: the model's raw probability, which includes the blue-side advantage seen in the data.")
+    s0 = res["side_logit"] if neutral else 0.0
+    p, q = (float(dm.neutralize(dm.p_blue(f, model, state, ut), s0)) for ut in (True, False))
+    if neutral:
+        st.caption(f"Blue side advantage in the model: {float(dm._sig(res['side_logit'])) * 100 - 50:+.1f} pts (blue won {res['blue_rate']:.1%} of all games, "
+                   f"{res['blue_rate_test']:.1%} of the newest ones){'; re-estimated on the newest games' if res.get('side_corrected') else ''}. It is removed from the numbers below.")
     for col, (lab, v) in zip(st.columns(2), [("Draft + team history", p), ("Draft only (team blanked)", q)]):
         with col.container(border=True):
             st.caption(lab)
@@ -725,13 +732,25 @@ def draft():
     with st.expander("Composition notes"):
         for col, s in zip(st.columns(2), ("blue", "red")):
             col.markdown(f"**{s.title()}**\n\n" + "\n\n".join(dm.explain(state[s]["picks"])))
-    c1, c2, c3 = st.columns(3)
+    st.subheader("Suggestions")
+    c1, c2 = st.columns(2)
+    phase = c1.segmented_control("I want to", ["PICK", "BAN"], default="PICK", format_func=lambda x: "Pick a hero" if x == "PICK" else "Ban a hero", key="sg_phase") or "PICK"
+    side = c2.segmented_control("I am playing", ["blue", "red"], default="blue", format_func=lambda x: "🔵 Blue" if x == "blue" else "🔴 Red", key="sg_side") or "blue"
+    c3, c4 = st.columns(2)
     strict = c3.toggle("Limit to heroes' usual roles", value=True)
-    phase = c1.segmented_control("Phase", ["PICK", "BAN"], default="PICK") or "PICK"
-    side = c2.segmented_control("Suggestions for side", ["blue", "red"], default="blue") or "blue"
-    sg = dm.suggest(f, model, state, side, phase, [h for h in f.heroes if h not in used], strict_roles=strict)
-    if not sg.empty:
-        st.dataframe(sg, hide_index=True, width="stretch", column_config={sg.columns[-1]: pct(sg.columns[-1])})
+    mn = c4.slider("Minimum history (picks in that role)", 0, 50, 10, help="Heroes with fewer picks in that role are not suggested: the model has little to learn from for them.")
+    sg = dm.suggest(f, model, state, side, phase, [h for h in f.heroes if h not in used], strict_roles=strict, s0=s0, stats=res["hero_stats"], min_picks=mn)
+    if sg.empty:
+        st.info("No suggestion fits these filters. Lower the minimum history or untick the role limit.")
+    else:
+        pc = sg.columns[2]
+        st.dataframe(sg, hide_index=True, width="stretch", column_config={
+            pc: pct(pc), "Win % in role": pct("Win % in role"),
+            sg.columns[3]: st.column_config.NumberColumn(sg.columns[3], format="%+.1f",
+                                                         help="Pick: how much your win probability rises if you take this hero. Ban: how much it would drop if the opponent took it."),
+            "Picks": st.column_config.NumberColumn("Picks", help="Times this hero was played in this role in the training data.")})
+        st.caption("Ordered by the biggest gain for you" if phase == "PICK" else "Ordered by the biggest loss for you if the opponent gets the hero"
+                   " · one step ahead: it does not predict what the opponent will take next · a hero with a low Picks count is a guess, not a pattern.")
 
 
 _simulate = st.cache_data(show_spinner="Running simulation…")(pm.simulate_groups)
