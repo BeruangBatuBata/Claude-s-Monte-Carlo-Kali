@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 ROLES = ["EXP", "Jungle", "Mid", "Gold", "Roam"]
 AUTO_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hero_data_auto.json")
 _SKIP = ("_", "standings_", "registry", "hero_data_auto")
+NOT_A_HERO = {"default", "tbd", "none", "null", "unknown", "n/a", "-", ""}  # placeholders Liquipedia uses for an unknown pick
 
 
 def _key(n):
@@ -38,7 +39,7 @@ def draft_entries(df, known, roles=ROLES, min_picks=3, min_share=.2):
         keys.setdefault(_key(h), h)
     new, variants = {}, {}
     for h, c in sorted(counts.items()):
-        if h in known:
+        if h in known or str(h).strip().lower() in NOT_A_HERO:
             continue
         if _key(h) in keys:
             variants[h] = keys[_key(h)]
@@ -48,6 +49,17 @@ def draft_entries(df, known, roles=ROLES, min_picks=3, min_share=.2):
         rs = rs or [max(c, key=lambda r: (c[r], -roles.index(r)))]
         new[h] = {"picks": tot, "builds": [{"build_name": r, "primary_role": r, "sub_role": [], "tags": []} for r in rs]}
     return new, variants
+
+
+def snippet(new):
+    """Paste-ready lines for hero_data.py: (HERO_PROFILES lines, HERO_DAMAGE_TYPE lines) with empty tags and damage type to fill in."""
+    prof, dmg = [], []
+    for h, e in sorted(new.items()):
+        bs = e["builds"]
+        rows = [{"build_name": "Standard" if len(bs) == 1 else b["build_name"], "primary_role": b["primary_role"], "sub_role": [], "tags": []} for b in bs]
+        prof.append(f"    {h!r}: {rows!r},")
+        dmg.append(f"    {h!r}: [],")
+    return prof, dmg
 
 
 def load_matches(data_dir="data"):
@@ -128,6 +140,12 @@ def main(data_dir="data"):
     for v, c in variants.items():
         print(f"  VARIANT  {v} = {c}")
     print("hero_data_auto.json " + ("updated." if write_auto(new, variants) else "unchanged."))
+    if new:
+        prof, dmg = snippet(new)
+        print("\nPaste into HERO_PROFILES in hero_data.py, then fill in sub_role and tags:")
+        print("\n".join(prof))
+        print("\nPaste into HERO_DAMAGE_TYPE ('Physical', 'Magic', 'True'):")
+        print("\n".join(dmg))
 
 
 if __name__ == "__main__":
