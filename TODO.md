@@ -41,3 +41,5 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 - Decide the future of the published single-file web version (still Indonesian, much simpler than the Streamlit app)
 - Restrict access to the Streamlit app so others cannot use the API quota
 - Default selection when the URL is empty (nothing is loaded automatically today)
+
+- DONE hero_sync.py: draft profiles for heroes missing from hero_data.py (see HANDOFF 6b). Next: optional enrichment of class/damage type for new heroes from Liquipedia hero pages (needs one sample page to write the parser)

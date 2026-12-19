@@ -398,7 +398,7 @@ def _hero_map():
 
 
 def _role_meta():
-    tabs, chk = core.role_meta(df, dm.ROLES, dm.HERO_PROFILES)
+    tabs, chk = core.role_meta(df, dm.ROLES, dm.CURATED_PROFILES)
     if chk["status"] == "low":
         st.warning(f"Pick order does not look like roles in this data: only {chk['match']:.0f}% of picks match their hero's usual role, "
                    "so the role view is hidden rather than shown wrong.")
@@ -637,11 +637,15 @@ def draft():
     if acc[best] < 0.55:
         st.warning(f"Model accuracy ({acc[best]:.1%}) is close to a coin flip. Treat the probabilities and suggestions as rough; "
                    "select more tournaments or a longer time range for a stronger model.")
-    miss = [h for h in f.heroes if h not in dm.HERO_PROFILES]
-    if not dm.HERO_PROFILES:
+    miss = [h for h in f.heroes if h not in dm.CURATED_PROFILES]
+    if not dm.CURATED_PROFILES:
         st.warning("hero_data.py not found: tags, composition notes and role limits are disabled.")
     elif miss:
-        st.caption(f"⚠️ {len(miss)} heroes have no profile in hero_data.py: {', '.join(miss[:10])}{'…' if len(miss) > 10 else ''}")
+        n_new, n_var = sum(h in dm.AUTO_NEW for h in miss), sum(h in dm.AUTO_VARIANT for h in miss)
+        st.caption(f"⚠️ {len(miss)} heroes have no curated profile in hero_data.py: {', '.join(miss[:10])}{'…' if len(miss) > 10 else ''}. "
+                   + (f"{n_new} use an auto-generated draft (role only, no tags)" if n_new else "")
+                   + (", " if n_new and n_var else "") + (f"{n_var} are spelling variants of a curated hero (profile copied)" if n_var else "")
+                   + ("." if n_new or n_var else "Add them to hero_data.py."))
     keys = [f"{s}_{r}" for s in ("blue", "red") for r in dm.ROLES] + ["blue_bans", "red_bans"]
     flat = lambda v: v if isinstance(v, list) else ([v] if v else [])
     used = {h for k in keys for h in flat(st.session_state.get(k))}
@@ -935,13 +939,13 @@ PAGES.update(P)
 pg = st.navigation({"Summary": [P["overview"]],
                     "Analysis": [P[k] for k in ("hero", "detail", "h2h", "synergy", "playoff")],
                     "AI": [P["draft"]]})
-_dq = core.data_quality(df, set(dm.HERO_PROFILES) or None)
+_dq = core.data_quality(df, set(dm.CURATED_PROFILES) or None)
 if _dq["incomplete"] or _dq["missing"]:
     _bits = []
     if _dq["incomplete"]:
         _bits.append(f"{_dq['incomplete']} of {_dq['games']} games ({_dq['pct']:.1f}%) have fewer than 5 picks on a side")
     if _dq["missing"]:
-        _bits.append(f"{len(_dq['missing'])} picked heroes have no profile in hero_data.py")
+        _bits.append(f"{len(_dq['missing'])} picked heroes have no curated profile in hero_data.py")
     st.warning("⚠️ Incomplete hero data: " + "; ".join(_bits))
     with st.expander("Data quality details"):
         st.markdown("Hero statistics under-count the affected games, and the draft model skips games without 5 picks per side. "

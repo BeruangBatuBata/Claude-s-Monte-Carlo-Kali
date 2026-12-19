@@ -17,6 +17,18 @@ except ImportError:
     except ImportError:
         HERO_PROFILES, HERO_DAMAGE_TYPE = {}, {}
 
+# Curated profiles (hero_data.py) stay as they are. Heroes missing from them get a draft from hero_data_auto.json (made by hero_sync.py):
+# role only for new heroes, a copy of the curated profile for spelling variants. CURATED_PROFILES = what the user maintains by hand.
+CURATED_PROFILES = dict(HERO_PROFILES)
+HERO_PROFILES, HERO_DAMAGE_TYPE = dict(HERO_PROFILES), dict(HERO_DAMAGE_TYPE)  # copies: the user's module dicts are never modified
+AUTO_NEW, AUTO_VARIANT = set(), set()
+if HERO_PROFILES:
+    try:
+        import hero_sync as _hs
+        AUTO_NEW, AUTO_VARIANT = _hs.apply_auto(HERO_PROFILES, HERO_DAMAGE_TYPE, _hs.load_auto())
+    except Exception:  # drafts are optional: never break the app because of them
+        AUTO_NEW, AUTO_VARIANT = set(), set()
+
 ROLES = ["EXP", "Jungle", "Mid", "Gold", "Roam"]
 
 
