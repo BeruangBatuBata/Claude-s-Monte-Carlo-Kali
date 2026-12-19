@@ -1,5 +1,5 @@
 {
- "generated_at": "2026-12-19 14:17 UTC",
+ "generated_at": "2026-12-19 18:37 UTC",
  "new": {
   "Hirara": {
    "builds": [
@@ -10,7 +10,7 @@
      "tags": []
     }
    ],
-   "picks": 1429
+   "picks": 1431
   },
   "Kalea": {
    "builds": [
@@ -60,7 +60,7 @@
      "tags": []
     }
    ],
-   "picks": 1340
+   "picks": 1342
   },
   "Suyou": {
    "builds": [
