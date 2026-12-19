@@ -105,14 +105,17 @@ def _state(r):
 
 def sample_weights(dates, half_life=None):
     """Recency weights: a game `half_life` days older than the newest counts half as much (floor 2%). None = equal weights."""
-    if not half_life:
+    if half_life is None or half_life != half_life or not half_life:  # None, NaN or 0 = equal weights
         return np.ones(len(dates))
     age = (dates.max() - dates).dt.total_seconds().values / 86400
     return np.maximum(0.5 ** (age / float(half_life)), 0.02)
 
 
-def _models():
-    ms = {"Logistic": LogisticRegression(C=0.3, max_iter=1000)}
+LOGIT_C = (0.01, 0.03, 0.1, 0.3)  # regularization strengths tried (smaller = simpler model; many features and weak signal favour small C)
+
+
+def _models(C=0.3):
+    ms = {"Logistic": LogisticRegression(C=C, max_iter=1000)}
     if XGBClassifier:
         ms["XGBoost"] = XGBClassifier(n_estimators=200, max_depth=4, learning_rate=0.05, subsample=0.8, colsample_bytree=0.8, eval_metric="logloss")
     return ms
@@ -124,44 +127,75 @@ def _scores(y, p):
             "Brier": float(((p - y) ** 2).mean())}
 
 
-def fit(df, half_life=120.0, test_frac=0.2, min_games=100):
-    """Train on `df` (games table). Older games train, the newest `test_frac` test (time split, like predicting the future);
-    the best model (lowest test log loss) is refit on everything. Returns a dict: f, model, name, metrics (table incl. baseline),
-    calibration (table), counts and dates. Games are weighted by recency (`half_life` days; None = equal)."""
+HALF_LIVES = (30, 60, 120, 240, None)  # days a game must be older to count half as much; None = all games equal
+
+
+def _label(hl):
+    return "Equal weight" if not hl else f"{hl} days"
+
+
+def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150):
+    """Train on `df` (games table). Time order: oldest games train, the next `valid_frac` choose the settings (recency half-life,
+    model type), the newest `test_frac` test the result, so reported numbers come from games that never influenced any choice.
+    half_life: "auto" (try HALF_LIVES), a number of days, or None (equal weights). The chosen model is refit on all games.
+    Also tries regularization strengths (LOGIT_C) for the logistic model.
+    Returns a dict: f, model, name, half_life, C, metrics (incl. baseline and a draft-only row), tried, calibration, counts, dates."""
     d = df[(df.blue_picks.str.len() == 5) & (df.red_picks.str.len() == 5)].sort_values("date", kind="stable").reset_index(drop=True)
     if len(d) < min_games:
-        raise ValueError(f"Need at least {min_games} games with 5 picks per side to train and test the model (found {len(d)}).")
+        raise ValueError(f"Need at least {min_games} games with 5 picks per side to train, tune and test the model (found {len(d)}).")
     heroes = sorted({h for c in ("blue_picks", "red_picks") for l in d[c] for h in l})
     f = Featurizer(heroes, sorted(set(d.blue) | set(d.red)))
-    X = f.matrix([_state(r) for r in d.itertuples()])
+    states = [_state(r) for r in d.itertuples()]
+    X, X0 = f.matrix(states), f.matrix(states, use_team=False)
     y = (d.winner == "blue").astype(int).values
-    w = sample_weights(d.date, half_life)
-    cut = int(len(d) * (1 - test_frac))
-    if cut < 50 or len(d) - cut < 20 or len(set(y[:cut])) < 2:
-        raise ValueError("Not enough games (or only one winner side) for a train/test split; select more data.")
-    rows, fitted = [], {}
-    base_p = float(np.average(y[:cut], weights=w[:cut]))
-    rows.append({"Model": "Baseline (always blue win rate)", **_scores(y[cut:], np.full(len(y) - cut, base_p))})
-    for name, m in _models().items():
-        m.fit(X[:cut], y[:cut], sample_weight=w[:cut])
-        fitted[name] = m
-        rows.append({"Model": name, **_scores(y[cut:], m.predict_proba(X[cut:])[:, 1])})
+    n = len(d)
+    cut_t = int(n * (1 - test_frac))
+    cut_v = int(n * (1 - test_frac - valid_frac))
+    if cut_v < 50 or cut_t - cut_v < 20 or n - cut_t < 20 or len(set(y[:cut_v])) < 2:
+        raise ValueError("Not enough games (or only one winner side) for a train/validation/test split; select more data.")
+    W = lambda hl, k: sample_weights(d.date.iloc[:k], hl)
+
+    def run(kind, hl, Xm, k_fit, lo, hi, C=0.3):  # fit on [:k_fit], score on [lo:hi]
+        m = _models(C)[kind].fit(Xm[:k_fit], y[:k_fit], sample_weight=W(hl, k_fit))
+        return m, _scores(y[lo:hi], m.predict_proba(Xm[lo:hi])[:, 1])
+    cands = HALF_LIVES if half_life == "auto" else (half_life,)
+    rec_rows = [(hl, f"Recency: {_label(hl)}", run("Logistic", hl, X, cut_v, cut_v, cut_t)[1]["Log loss"]) for hl in cands]  # hl stays a Python value: a DataFrame would turn None into NaN
+    hl0 = min(rec_rows, key=lambda t: t[2])[0]
+    rec = pd.DataFrame([{"Setting": s, "Valid log loss": v} for _, s, v in rec_rows])
+    reg = pd.DataFrame([{"C": c, "Setting": f"Regularization C={c} (recency {_label(hl0)})", "Valid log loss": run("Logistic", hl0, X, cut_v, cut_v, cut_t, C=c)[1]["Log loss"]}
+                        for c in LOGIT_C])
+    c_best = float(reg.sort_values("Valid log loss").C.iloc[0])
+    tried = pd.concat([rec[["Setting", "Valid log loss"]], reg[["Setting", "Valid log loss"]]], ignore_index=True)
+    hls = {"Logistic": hl0}
+    valid = {"Logistic": reg["Valid log loss"].min()}
+    for kind in _models():
+        if kind != "Logistic":
+            hls[kind] = hl0
+            valid[kind] = run(kind, hl0, X, cut_v, cut_v, cut_t)[1]["Log loss"]
+    best = min(valid, key=valid.get)
+    Cs = {"Logistic": c_best}
+    base_p = float(np.average(y[:cut_t], weights=W(None if half_life is None else hls[best], cut_t)))
+    rows, preds = [{"Model": "Baseline (always blue win rate)", **_scores(y[cut_t:], np.full(n - cut_t, base_p))}], {}
+    for kind in _models():
+        m, sc = run(kind, hls[kind], X, cut_t, cut_t, n, Cs.get(kind, 0.3))
+        preds[kind] = m.predict_proba(X[cut_t:])[:, 1]
+        rows.append({"Model": kind, **sc})
+    rows.append({"Model": f"{best} · draft only (team blanked)", **run(best, hls[best], X0, cut_t, cut_t, n, Cs.get(best, 0.3))[1]})
     metrics = pd.DataFrame(rows)
-    best = metrics[metrics.Model.isin(fitted)].sort_values("Log loss").Model.iloc[0]
-    p_test = fitted[best].predict_proba(X[cut:])[:, 1]
-    cal = pd.DataFrame({"p": p_test, "y": y[cut:]})
+    cal = pd.DataFrame({"p": preds[best], "y": y[cut_t:]})
     cal["bin"] = pd.qcut(cal.p, 5, duplicates="drop")
     cal = cal.groupby("bin", observed=True).agg(**{"Predicted %": ("p", "mean"), "Actual %": ("y", "mean"), "Games": ("y", "size")}).reset_index(drop=True)
     cal[["Predicted %", "Actual %"]] *= 100
-    model = _models()[best].fit(X, y, sample_weight=w)
-    return {"f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "n_all": len(d), "n_train": cut, "n_test": len(d) - cut,
-            "date_min": d.date.min(), "date_max": d.date.max(), "test_from": d.date.iloc[cut], "half_life": half_life,
-            "baseline_p": base_p, "acc": {r["Model"]: r["Accuracy"] for r in rows}}
+    model = _models(Cs.get(best, 0.3))[best].fit(X, y, sample_weight=sample_weights(d.date, hls[best]))
+    return {"f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "tried": tried, "auto": half_life == "auto", "C": Cs.get(best),
+            "n_all": n, "n_train": cut_t, "n_valid": cut_t - cut_v, "n_test": n - cut_t, "date_min": d.date.min(), "date_max": d.date.max(),
+            "test_from": d.date.iloc[cut_t], "half_life": hls[best], "baseline_p": base_p,
+            "acc": {r["Model"]: r["Accuracy"] for r in rows}}
 
 
 def train(df):
     """Old interface: (featurizer, model, {model: accuracy}, best name). Use fit() for the full result."""
-    r = fit(df, half_life=None, min_games=50)
+    r = fit(df, half_life=None, min_games=100)
     return r["f"], r["model"], {k: v for k, v in r["acc"].items() if k in _models()}, r["name"]
 
 

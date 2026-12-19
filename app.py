@@ -639,6 +639,9 @@ def _reliability(res):
     gain = base["Log loss"] - me["Log loss"]
     head = (f"Tested on the newest {res['n_test']:,} games (from {res['test_from']:%d %b %Y}), which it did not train on: "
             f"**{me['Accuracy']:.1%}** correct vs **{base['Accuracy']:.1%}** for always guessing the usual winner side.")
+    do = [i for i in m.index if "draft only" in i]
+    if do:
+        head += f" From the draft alone, without knowing the teams: **{m.loc[do[0], 'Accuracy']:.1%}**."
     if gain <= 0.002:
         st.warning(head + " The model is **no better than that baseline**, so treat the probabilities as a rough guide, not a prediction.")
     elif gain < 0.01:
@@ -652,8 +655,13 @@ def _reliability(res):
         st.markdown("**Calibration.** Games are grouped by the probability the model gave blue. If it is well calibrated, each point lies on the dashed line "
                     "(when it says 70%, blue wins about 70% of the time).")
         _calib_chart(res["calibration"])
-        st.caption(f"Trained on {res['n_train']:,} older games, tested on {res['n_test']:,} newer ones, then refit on all {res['n_all']:,}. "
+        st.caption(f"Trained on {res['n_train'] - res['n_valid']:,} older games, the next {res['n_valid']:,} were used to choose the settings, "
+                   f"the newest {res['n_test']:,} only to test; the final model is refit on all {res['n_all']:,}. "
                    + (f"Games count half as much for every {res['half_life']:.0f} days older." if res["half_life"] else "All games count equally."))
+        if len(res["tried"]) > 1:
+            st.markdown("**Settings compared** (on the games used to choose settings; lower log loss is better):")
+            st.dataframe(res["tried"], hide_index=True, width="stretch",
+                         column_config={"Valid log loss": st.column_config.NumberColumn(format="%.4f")})
 
 
 def draft():
@@ -664,19 +672,23 @@ def draft():
     mode = c1.segmented_control("Train on", modes, default=modes[0], key="draft_train_on",
                                 help="All cached tournaments: no need to choose anything, the model uses every game saved in the app's data folder and "
                                      "trusts recent games more. My current selection: only the games from your sidebar filters.") or modes[0]
-    hl = c2.select_slider("Recent games count more", [30, 60, 120, 240, 0], value=120, key="draft_hl",
-                          format_func=lambda x: "Equal weight" if not x else f"Half-life {x} days",
-                          help="A game this many days older counts half as much. Shorter = follows the current meta more closely, but learns from fewer games.")
+    hl = c2.select_slider("Recent games count more", ["Auto", 30, 60, 120, 240, 0], value="Auto", key="draft_hl",
+                          format_func=lambda x: x if x == "Auto" else ("Equal weight" if not x else f"Half-life {x} days"),
+                          help="Auto tries several settings on older games and keeps the best one. A game this many days older counts half as much: "
+                               "shorter follows the current meta more closely, but learns from fewer games.")
+    hl = "auto" if hl == "Auto" else (hl or None)
     if c3.button("Retrain", help="Forget the trained model and train again"):
         _fit_auto.clear()
         _fit_sel.clear()
     try:
-        res = _fit_auto(fp, hl or None) if mode == modes[0] and fp else _fit_sel(df, hl or None)
+        res = _fit_auto(fp, hl) if mode == modes[0] and fp else _fit_sel(df, hl)
     except ValueError as e:
         st.warning(str(e))
         return
     f, model, best = res["f"], res["model"], res["name"]
+    rec = "equal weight" if not res["half_life"] else f"{res['half_life']:.0f}-day half-life"
     st.caption(f"{best} model · trained on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
+               f" · recency: {rec}{' (chosen automatically)' if res.get('auto') else ''}"
                + (" · all cached tournaments" if mode == modes[0] and fp else " · your current selection"))
     _reliability(res)
     miss = [h for h in f.heroes if h not in dm.CURATED_PROFILES]
