@@ -46,8 +46,8 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 
 ## Drafting Assistant roadmap
 1. DONE auto training + honest evaluation (see HANDOFF 6c)
-2. Draft replay
-3. Opponent scouting report
-4. Explained suggestions (counters/synergy with sample sizes, team hero pool)
-5. Model upgrades (team rating, pair features)
-6. Real pick/ban order mode with undo
+2. DONE Draft replay (contributions, better-pick review, assumed-order step-through)
+3. DONE Opponent scouting report
+4. PARTLY DONE explained suggestions (gain, picks, win % in role, min history); still open: counters/synergy reasons, team hero pool filter
+5. Model upgrades (team rating instead of team label, counter/synergy pair features)
+6. Real pick/ban order mode: blocked, the data has no pick order (only final picks and bans)

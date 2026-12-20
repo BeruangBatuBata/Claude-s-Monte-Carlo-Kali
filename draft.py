@@ -248,7 +248,7 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150):
             parts.append(pd.DataFrame({"Hero": d[f"{s}_picks"].str[k], "Role": r, "win": (d.winner == s).astype(int)}))
     hs = pd.concat(parts).groupby(["Hero", "Role"]).win.agg(Picks="size", Wins="sum")
     hs["Win %"] = hs.Wins / hs.Picks * 100
-    return {"side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift), "side_logit": side_logit(f, model),
+    return {"model_oos": Shifted(m_best, s_win) if use_shift else m_best, "side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift), "side_logit": side_logit(f, model),
             "blue_rate": float(y.mean()), "blue_rate_test": float(y[cut_t:].mean()), "hero_stats": hs.drop(columns="Wins"), "f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "tried": tried, "auto": half_life == "auto", "C": Cs.get(best),
             "n_all": n, "n_train": cut_t, "n_valid": cut_t - cut_v, "n_test": n - cut_t, "date_min": d.date.min(), "date_max": d.date.max(),
             "test_from": d.date.iloc[cut_t], "half_life": hls[best], "baseline_p": base_p,
@@ -270,14 +270,14 @@ def can_play(h, r):
     return not ps or any(p["primary_role"] == r for p in ps)
 
 
-def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True, s0=0.0, stats=None, min_picks=0):
+def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True, s0=0.0, stats=None, min_picks=0, roles=None):
     """PICK: the hero+role that raises `side`'s win probability most. BAN: the heroes that would hurt `side` most if the opponent got them.
     s0 = blue-side level to remove (0 = keep it). stats = fit()['hero_stats'] (Picks and Win % per hero and role); heroes with fewer than
     `min_picks` picks in that role are skipped, because the model can only guess about them.
     Columns: Hero, Role, win probability, change vs the current draft (pts), Picks, Win % in role."""
     tgt = side if phase == "PICK" else ("red" if side == "blue" else "blue")
     cands = [(h, r) for h in avail for r in ROLES
-             if r not in state[tgt]["picks"] and (not strict_roles or can_play(h, r))]
+             if r not in state[tgt]["picks"] and (roles is None or r in roles) and (not strict_roles or can_play(h, r))]
     if not cands:
         return pd.DataFrame()
     mine = lambda pb: (pb if side == "blue" else 1 - pb) * 100
@@ -336,3 +336,105 @@ def series_probs(p, n=3):
         res[f"{need}-{loss}"] = c * p ** need * q ** loss
         res[f"{loss}-{need}"] = c * q ** need * p ** loss
     return dict(sorted(res.items(), key=lambda kv: -kv[1]))
+
+
+# ---------- draft replay / review ----------
+def _blank_team(state):
+    s = copy.deepcopy(state)
+    for k in ("blue", "red"):
+        s[k]["team"] = ""
+    return s
+
+
+def contributions(f, model, state, s0=0.0, use_team=True, stats=None, min_picks=10):
+    """Effect of every pick, ban and team on the winning chances of the side that owns it. Returns (P(blue wins) of the full draft, table).
+    Effect (pts) > 0 means the item helped its side. A pick is compared with a TYPICAL pick in its role (the average over the heroes usually played
+    there, weighted by how often they are played; needs `stats` = fit()['hero_stats']); without stats, with leaving the slot empty.
+    A ban or a team is compared with not having it."""
+    base = state if use_team else _blank_team(state)
+    taken = {h for s in ("blue", "red") for h in list(base[s]["picks"].values()) + list(base[s]["bans"])}
+    jobs, rows = [], []  # jobs: (row index, [(state, weight)])
+    for s in ("blue", "red"):
+        for r, h in base[s]["picks"].items():
+            alts = []
+            if stats is not None and len(stats):
+                try:
+                    t = stats.xs(r, level="Role")
+                except KeyError:
+                    t = stats.iloc[0:0]
+                t = t[(t.Picks >= min_picks) & ~t.index.isin(taken - {h})]
+                for hero, w in t.Picks.items():
+                    x = copy.deepcopy(base)
+                    x[s]["picks"][r] = hero
+                    alts.append((x, float(w)))
+            if not alts:
+                x = copy.deepcopy(base)
+                del x[s]["picks"][r]
+                alts = [(x, 1.0)]
+            rows.append({"Side": s, "Type": "Pick", "Role": r, "Hero": h})
+            jobs.append(alts)
+        for h in base[s]["bans"]:
+            x = copy.deepcopy(base)
+            x[s]["bans"] = [b for b in x[s]["bans"] if b != h]
+            rows.append({"Side": s, "Type": "Ban", "Role": "", "Hero": h})
+            jobs.append([(x, 1.0)])
+        if base[s]["team"]:
+            x = copy.deepcopy(base)
+            x[s]["team"] = ""
+            rows.append({"Side": s, "Type": "Team", "Role": "", "Hero": base[s]["team"]})
+            jobs.append([(x, 1.0)])
+    flat = [base] + [x for alts in jobs for x, _ in alts]
+    P = neutralize(model.predict_proba(f.matrix(flat))[:, 1], s0)
+    p_full, k = float(P[0]), 1
+    for row, alts in zip(rows, jobs):
+        w = np.array([w for _, w in alts])
+        p_ref = float(np.average(P[k:k + len(alts)], weights=w))
+        k += len(alts)
+        row["Effect (pts)"] = (p_full - p_ref) * 100 * (1 if row["Side"] == "blue" else -1)
+    return p_full, pd.DataFrame(rows, columns=["Side", "Type", "Role", "Hero", "Effect (pts)"])
+
+
+def replay_steps(state):
+    """Cumulative partial drafts: teams, then bans (blue/red alternating), then picks by role (blue/red alternating).
+    The match data does not record the real order of picks and bans, so this order is an assumption."""
+    cur = {s: {"picks": {}, "bans": [], "team": state[s]["team"]} for s in ("blue", "red")}
+    steps = [("Teams only" if (state["blue"]["team"] or state["red"]["team"]) else "Empty draft", copy.deepcopy(cur))]
+    for i in range(max(len(state[s]["bans"]) for s in ("blue", "red"))):
+        for s in ("blue", "red"):
+            if i < len(state[s]["bans"]):
+                cur[s]["bans"].append(state[s]["bans"][i])
+                steps.append((f"{s.title()} bans {state[s]['bans'][i]}", copy.deepcopy(cur)))
+    for r in ROLES:
+        for s in ("blue", "red"):
+            if r in state[s]["picks"]:
+                cur[s]["picks"][r] = state[s]["picks"][r]
+                steps.append((f"{s.title()} picks {state[s]['picks'][r]} ({r})", copy.deepcopy(cur)))
+    return steps
+
+
+def replay_curve(f, model, steps, s0=0.0, use_team=True):
+    """P(blue wins) after every step of replay_steps."""
+    states = [s if use_team else _blank_team(s) for _, s in steps]
+    p = neutralize(model.predict_proba(f.matrix(states))[:, 1], s0)
+    return pd.DataFrame({"Step": range(len(steps)), "Draft step": [l for l, _ in steps], "Blue win %": p * 100})
+
+
+def review(f, model, state, s0=0.0, stats=None, min_picks=10, use_team=True):
+    """For every pick: the best other hero the model would have put in that slot (one-step what-if, same role, enough history).
+    Returns Side, Role, Picked, win probabilities (for that side) and the Gain in points (0 when the pick was already the best)."""
+    base = state if use_team else _blank_team(state)
+    taken = {h for s in ("blue", "red") for h in list(base[s]["picks"].values()) + list(base[s]["bans"])}
+    avail = [h for h in f.heroes if h not in taken]
+    p_blue_now = float(neutralize(p_blue(f, model, base), s0))
+    rows = []
+    for s in ("blue", "red"):
+        mine = (p_blue_now if s == "blue" else 1 - p_blue_now) * 100
+        for r, h in base[s]["picks"].items():
+            x = copy.deepcopy(base)
+            del x[s]["picks"][r]
+            sg = suggest(f, model, x, s, "PICK", avail, k=1, s0=s0, stats=stats, min_picks=min_picks, roles=[r])
+            alt, pa = (sg.Hero.iloc[0], float(sg["Win prob %"].iloc[0])) if len(sg) else ("-", mine)
+            gain = max(pa - mine, 0.0)
+            rows.append({"Side": s, "Role": r, "Picked": h, "Win prob %": mine, "Better pick": alt if gain > 0 else "(already the best)",
+                         "Win prob % with it": pa if gain > 0 else mine, "Gain (pts)": gain})
+    return pd.DataFrame(rows, columns=["Side", "Role", "Picked", "Win prob %", "Better pick", "Win prob % with it", "Gain (pts)"])

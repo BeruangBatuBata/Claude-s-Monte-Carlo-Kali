@@ -187,6 +187,10 @@ GUIDE = """
 
 **4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
 
+**5. Draft Replay.** Pick a finished game and see what each hero was worth compared with a typical pick in its role, where a different pick would have helped most, and how the win probability builds up as the draft fills.
+
+**6. Scouting Report.** Choose a team to see its favourite heroes per role, signature picks, what opponents ban against it and which of its picks a ban would hurt most. Add an opponent to see the head-to-head record and the heroes both teams like.
+
 Dates and times use the time zone chosen in the sidebar (your browser's by default).
 """
 
@@ -753,6 +757,192 @@ def draft():
                    " · one step ahead: it does not predict what the opponent will take next · a hero with a low Picks count is a guess, not a pattern.")
 
 
+def _trained():
+    """The draft model for the replay page: same data source and recency setting as the Drafting Assistant page (shared cache)."""
+    fp = hero_sync.data_fingerprint("data")
+    hl = st.session_state.get("draft_hl", "Auto")
+    hl = "auto" if hl == "Auto" else (hl or None)
+    mode = st.session_state.get("draft_train_on")
+    return _fit_auto(fp, hl) if fp and mode in (None, "All cached tournaments") else _fit_sel(df, hl)
+
+
+def _naive(ts):
+    ts = pd.Timestamp(ts)
+    return ts.tz_localize(None) if ts.tzinfo else ts
+
+
+def replay():
+    st.title("Draft Replay")
+    st.caption("Review the draft of a finished game: what every hero was worth, where another pick would have helped, and how the win probability moves "
+               "as the draft fills up. Games come from your sidebar filters.")
+    try:
+        res = _trained()
+    except ValueError as e:
+        st.warning(str(e))
+        return
+    f = res["f"]
+    c1, c2 = st.columns([1, 2])
+    team = team_pick("rp_team", c1)
+    d = df if not team else df[(df.blue == team) | (df.red == team)]
+    d = d[(d.blue_picks.str.len() == 5) & (d.red_picks.str.len() == 5)].sort_values("date", ascending=False).head(300)
+    if d.empty:
+        st.info("No games with a complete draft (5 picks per side) in the selected data.")
+        return
+    games = list(d.itertuples())
+    won = lambda g: g.blue if g.winner == "blue" else g.red
+    i = c2.selectbox("Game (newest first)", range(len(games)), key="rp_game",
+                     format_func=lambda k: f"{games[k].date:%d %b %Y} · {games[k].blue} 🔵 vs 🔴 {games[k].red} · {won(games[k])} won")
+    row = games[i]
+    state, names = dm._state(row), {"blue": row.blue, "red": row.red}
+    c3, c4, c5 = st.columns(3)
+    use_team = c3.toggle("Include team strength", value=True, key="rp_use_team", help="Off: judge the heroes and bans only, as if the teams were unknown.")
+    neutral = c4.toggle("Side-neutral probabilities", value=True, key="rp_neutral", help="Removes the blue-side advantage, as on the Drafting Assistant page.")
+    mn = c5.slider("Minimum history for alternatives", 0, 50, 10, key="rp_min", help="Heroes with fewer picks in that role are not offered as alternatives.")
+    s0 = res["side_logit"] if neutral else 0.0
+    held = _naive(row.date) >= _naive(res["test_from"]) + pd.Timedelta(days=1)  # 1-day margin: game dates and model dates may differ by a time-zone offset
+    model = res["model_oos"] if held else res["model"]
+    p_full, ct = dm.contributions(f, model, state, s0, use_team, res["hero_stats"], mn)
+    pw = p_full if row.winner == "blue" else 1 - p_full
+    msg = (f"**{won(row)}** won. Before the game the model gave {won(row)} **{pw:.0%}** ({row.blue} {p_full:.0%} · {row.red} {1 - p_full:.0%}). "
+           + ("The model had the winner as the underdog." if pw < .5 else "The model had the winner ahead."))
+    (st.success if pw >= .5 else st.warning)(msg)
+    st.caption("This game is newer than the data the evaluation model trained on, so the probability is an honest forecast." if held else
+               "The model has seen this game in training, so its probability is flattering. Games from the test period (see the Drafting Assistant page) are judged without that advantage.")
+    for col, s, icon in zip(st.columns(2), ("blue", "red"), ("🔵", "🔴")):
+        t = ct[ct.Side == s]
+        with col.container(border=True):
+            st.subheader(f"{icon} {names[s]}")
+            st.dataframe(t[t.Type == "Pick"][["Role", "Hero", "Effect (pts)"]], hide_index=True, width="stretch",
+                         column_config={"Effect (pts)": st.column_config.NumberColumn("Effect (pts)", format="%+.1f",
+                                                                                      help="Win probability of this side with the hero minus with a typical pick in that role. Positive = it helped.")})
+            bans = t[t.Type == "Ban"]
+            if len(bans):
+                st.caption("Bans: " + ", ".join(f"{h} ({e:+.1f})" for h, e in zip(bans.Hero, bans["Effect (pts)"])))
+            tm = t[t.Type == "Team"]
+            if len(tm):
+                st.caption(f"Team history: {tm['Effect (pts)'].iloc[0]:+.1f} pts")
+    pk = ct[ct.Type == "Pick"].assign(Label=lambda x: x.Hero + " (" + x.Role + ")", Team=lambda x: x.Side.map(names))
+    st.altair_chart(alt.Chart(pk).mark_bar(cornerRadiusEnd=3).encode(
+        y=alt.Y("Label:N", sort="-x", title=None), x=alt.X("Effect (pts):Q", title="Effect on its side's win probability (pts)"),
+        color=alt.Color("Side:N", scale=alt.Scale(domain=["blue", "red"], range=["#6C8CFF", "#FF6B7A"]), legend=None),
+        tooltip=["Team", "Role", "Hero", alt.Tooltip("Effect (pts):Q", format="+.1f")]).properties(height=300), width="stretch")
+    st.subheader("Where a different pick would have helped")
+    rv = dm.review(f, model, state, s0, res["hero_stats"], mn, use_team)
+    rv = rv.assign(Team=rv.Side.map(names))
+    st.dataframe(rv[["Team", "Role", "Picked", "Win prob %", "Better pick", "Win prob % with it", "Gain (pts)"]], hide_index=True, width="stretch",
+                 column_config={"Win prob %": pct("Win prob %"), "Win prob % with it": pct("Win prob % with it"),
+                                "Gain (pts)": st.column_config.NumberColumn("Gain (pts)", format="%+.1f")})
+    st.caption("One-step what-ifs from a model with a modest edge: they point to where the draft looked weakest on paper, not proof that the game would have been won. "
+               "The better pick is the best other hero for that role with enough history, with everything else unchanged.")
+    st.subheader("Step through the draft")
+    steps = dm.replay_steps(state)
+    cv = dm.replay_curve(f, model, steps, s0, use_team)
+    k = st.slider("Step", 0, len(steps) - 1, len(steps) - 1, key=f"rp_step_{i}_{len(steps)}")
+    v = float(cv["Blue win %"].iloc[k]) / 100
+    st.progress(v, text=f"🔵 {v:.0%}  ·  🔴 {1 - v:.0%}")
+    st.caption(f"Step {k}: {cv['Draft step'].iloc[k]}")
+    line = alt.Chart(cv).mark_line(point=True, color="#6C8CFF").encode(
+        x=alt.X("Step:Q", axis=alt.Axis(tickMinStep=1)), y=alt.Y("Blue win %:Q", scale=alt.Scale(domain=[0, 100])), tooltip=["Draft step", alt.Tooltip("Blue win %:Q", format=".1f")])
+    now = alt.Chart(cv[cv.Step == k]).mark_circle(size=220, color="#FBBF24").encode(x="Step:Q", y="Blue win %:Q")
+    mid = alt.Chart(pd.DataFrame({"y": [50]})).mark_rule(strokeDash=[4, 4], color="#888").encode(y="y:Q")
+    st.altair_chart((mid + line + now).properties(height=240), width="stretch")
+    st.caption("The match data records the final picks and bans but not the order they happened in, so the steps are an assumption: bans first "
+               "(blue and red alternating), then picks by role (EXP, Jungle, Mid, Gold, Roam), blue before red. Read the curve as how the final draft builds up, "
+               "not as what the teams saw in the draft room.")
+
+
+def _scout_tables(s, c):
+    """Draft habits of one team: top heroes per role, hero pool, signature picks."""
+    r = s["roles"]
+    cols = c.columns(len(dm.ROLES))
+    for col, role in zip(cols, dm.ROLES):
+        col.markdown(f"**{role}**")
+        x = r[r.Role == role].head(3)
+        col.dataframe(x[["Hero", "Picks", "Share %", "Win %"]], hide_index=True, width="stretch",
+                      column_config={"Share %": st.column_config.NumberColumn("Share", format="%.0f%%"), "Win %": st.column_config.NumberColumn("Win %", format="%.0f%%")})
+    c.markdown("**Hero pool**")
+    c.dataframe(s["pool"], hide_index=True, width="stretch", column_config={"Top-3 share %": st.column_config.NumberColumn("Top-3 share %", format="%.0f%%",
+                help="Share of their games in that role covered by their three most played heroes. High = easy to prepare against.")})
+    c.markdown("**Signature picks** (played much more than the league average)")
+    sg = s["signature"].head(8)
+    c.dataframe(sg, hide_index=True, width="stretch", column_config={
+        "Pick %": st.column_config.NumberColumn("Pick %", format="%.0f%%"), "League pick %": st.column_config.NumberColumn("League pick %", format="%.0f%%"),
+        "Lift ×": st.column_config.NumberColumn("Lift ×", format="%.1f", help="Their pick rate divided by the league pick rate."), "Win %": pct("Win %")})
+
+
+def scout_page():
+    st.title("Scouting Report")
+    teams = sorted(set(df.blue) | set(df.red))
+    c1, c2, c3 = st.columns(3)
+    team = c1.selectbox("Team", teams, index=None, placeholder="Choose a team", key="sc_team")
+    opp = c2.selectbox("Opponent (optional)", [t for t in teams if t != team], index=None, placeholder="Compare with…", key="sc_opp")
+    win = c3.segmented_control("Games to use", ["Last 20", "Last 50", "All"], default="Last 50", key="sc_win",
+                               help="Newest games of that team within your sidebar filters. A shorter window follows their current form and meta.") or "Last 50"
+    if not team:
+        st.info("Choose a team to see how it drafts: favourite heroes per role, signature picks, what opponents ban against it and which of its picks hurt most to lose.")
+        return
+    last = None if win == "All" else int(win.split()[1])
+    s = core.scout(df, team, last, league=df)
+    if s is None:
+        st.info("This team has no games in the selected data.")
+        return
+    st.caption(f"{s['games']} games ({s['date_min']:%d %b %Y} – {s['date_max']:%d %b %Y}) from your sidebar filters. The data has no pick order, so first-pick and first-ban habits are not available.")
+    m = st.columns(4)
+    m[0].metric("Win rate", f"{s['win_rate']:.0f}%", f"{s['wins']}-{s['games'] - s['wins']}", border=True, delta_color="off")
+    m[1].metric("As blue", "-" if pd.isna(s["blue_win_rate"]) else f"{s['blue_win_rate']:.0f}%", f"{s['blue_games']} games", border=True, delta_color="off")
+    m[2].metric("As red", "-" if pd.isna(s["red_win_rate"]) else f"{s['red_win_rate']:.0f}%", f"{s['red_games']} games", border=True, delta_color="off")
+    m[3].metric("Last 10", s["form"].replace("W", "🟩").replace("L", "🟥"), border=True)
+    notes = core.scout_notes(s)
+    if notes:
+        with st.container(border=True):
+            st.markdown("**Scouting notes**")
+            for n in notes:
+                st.markdown(f"- {n}")
+    tabs = st.tabs(["Draft habits", "Bans", "What to ban against them"] + ([f"vs {opp}"] if opp else []))
+    with tabs[0]:
+        _scout_tables(s, st)
+    with tabs[1]:
+        l, r = st.columns(2)
+        pc = lambda c: {f"{c} %": st.column_config.NumberColumn("Share of games", format="%.0f%%")}
+        l.markdown(f"**Banned by {team}**")
+        l.dataframe(s["bans_by"].head(10), hide_index=True, width="stretch", column_config=pc("Bans"))
+        r.markdown(f"**Banned against {team}**")
+        r.dataframe(s["bans_against"].head(10), hide_index=True, width="stretch", column_config=pc("Bans"))
+    with tabs[2]:
+        bt = s["ban_targets"]
+        st.dataframe(bt.head(12), hide_index=True, width="stretch", column_config={
+            "Pick %": st.column_config.NumberColumn("Pick %", format="%.0f%%"), "Win % with": st.column_config.NumberColumn("Win % with", format="%.0f%%"),
+            "Win % without": st.column_config.NumberColumn("Win % without", format="%.0f%%"),
+            "Edge (pts)": st.column_config.NumberColumn("Edge (pts)", format="%+.0f", help="Win rate with the hero minus win rate in the games without it."),
+            "Impact (pts)": st.column_config.NumberColumn("Impact (pts)", format="%.1f", help="Pick rate × edge: the win-rate points they would lose if they played like they do without this hero."),
+            "Banned against them %": st.column_config.NumberColumn("Banned against them", format="%.0f%%", help="How often opponents already ban it.")})
+        st.caption("Heroes with at least 3 picks, ordered by impact. Win rates without a hero need at least 3 games without it. This shows association, not cause: "
+                   "a hero can look strong because the team plays it in easy matchups. A high Impact with a low 'Banned against them' is the most interesting row.")
+    if opp:
+        so = core.scout(df, opp, last, league=df)
+        with tabs[3]:
+            if so is None:
+                st.info(f"{opp} has no games in the selected data.")
+            else:
+                hh = core.h2h(df, team, opp)
+                x = st.columns(3)
+                x[0].metric(team, hh["a_wins"], border=True)
+                x[1].metric("Games head-to-head", hh["games"], border=True)
+                x[2].metric(opp, hh["b_wins"], border=True)
+                st.markdown("**Heroes both teams play often** (at least 10% of each team's games): the likely battleground")
+                ct = core.contested(s, so)
+                if ct.empty:
+                    st.caption("No hero is played by both teams in 10% or more of their games.")
+                else:
+                    st.dataframe(ct, hide_index=True, width="stretch")
+                l, r = st.columns(2)
+                for col, sc in ((l, s), (r, so)):
+                    col.markdown(f"**{sc['team']}: biggest ban targets**")
+                    col.dataframe(sc["ban_targets"][["Hero", "Picks", "Win % with", "Impact (pts)", "Banned against them %"]].head(5), hide_index=True, width="stretch")
+                for line in core.scout_notes(so):
+                    st.markdown(f"- {opp}: {line}")
+
+
 _simulate = st.cache_data(show_spinner="Running simulation…")(pm.simulate_groups)
 
 
@@ -1007,11 +1197,13 @@ P = {"overview": st.Page(overview, title="Overview", icon="📈", default=True),
      "h2h": st.Page(head_to_head, title="Head-to-Head", icon="⚔️"),
      "synergy": st.Page(synergy, title="Synergy & Counter", icon="🤝"),
      "playoff": st.Page(playoff, title="Playoff Odds", icon="🏆"),
-     "draft": st.Page(draft, title="Drafting Assistant", icon="🎯")}
+     "draft": st.Page(draft, title="Drafting Assistant", icon="🎯"),
+     "replay": st.Page(replay, title="Draft Replay", icon="⏪"),
+     "scout": st.Page(scout_page, title="Scouting Report", icon="🕵️")}
 PAGES.update(P)
 pg = st.navigation({"Summary": [P["overview"]],
-                    "Analysis": [P[k] for k in ("hero", "detail", "h2h", "synergy", "playoff")],
-                    "AI": [P["draft"]]})
+                    "Analysis": [P[k] for k in ("hero", "detail", "h2h", "synergy", "scout", "playoff")],
+                    "AI": [P["draft"], P["replay"]]})
 _dq = core.data_quality(df, set(dm.CURATED_PROFILES) or None)
 if _dq["incomplete"] or _dq["missing"]:
     _bits = []
