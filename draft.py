@@ -1,5 +1,5 @@
 """Model & logika Drafting Assistant (tanpa UI)."""
-import copy, math
+import copy, itertools, math
 from collections import defaultdict
 import numpy as np, pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -51,14 +51,65 @@ def team_tags(picks):
     return tags
 
 
+def elo_history(d, k=24.0, ramp=10):
+    """Elo-style team ratings from games in date order. Returns (blue rating, red rating) BEFORE each game (so no game sees its own result),
+    the final ratings and the games played per team. A team's rating counts fully only after `ramp` games (new teams stay near 1500)."""
+    R, N = {}, {}
+    eff = lambda t: 1500.0 + (R.get(t, 1500.0) - 1500.0) * min(1.0, N.get(t, 0) / ramp)
+    eb, er = np.empty(len(d)), np.empty(len(d))
+    for i, (b, r, w) in enumerate(zip(d.blue, d.red, d.winner)):
+        eb[i], er[i] = eff(b), eff(r)
+        rb, rr = R.get(b, 1500.0), R.get(r, 1500.0)
+        delta = k * ((1.0 if w == "blue" else 0.0) - 1 / (1 + 10 ** ((rr - rb) / 400)))
+        R[b], R[r] = rb + delta, rr - delta
+        N[b], N[r] = N.get(b, 0) + 1, N.get(r, 0) + 1
+    return eb, er, {t: eff(t) for t in R}, N
+
+
+def pair_counts(d):
+    """Hero pair records. syn[(a, b)] = [games, wins] for a and b (a < b) picked by the same side; ctr[(a, b)] = [games, wins of a] when a and b
+    (a < b) were picked on opposite sides."""
+    syn, ctr = {}, {}
+    for bp, rp, w in zip(d.blue_picks, d.red_picks, d.winner):
+        wb = 1 if w == "blue" else 0
+        for picks, won in ((bp, wb), (rp, 1 - wb)):
+            for a, b in itertools.combinations(sorted(picks), 2):
+                e = syn.setdefault((a, b), [0, 0])
+                e[0] += 1
+                e[1] += won
+        for a in bp:
+            for b in rp:
+                if a == b:
+                    continue
+                key, first_won = ((a, b), wb) if a < b else ((b, a), 1 - wb)
+                e = ctr.setdefault(key, [0, 0])
+                e[0] += 1
+                e[1] += first_won
+    return syn, ctr
+
+
 class Featurizer:
-    """Features: hero×role, ban, team (blue +1 / red -1), tag count difference (blue - red). Swapping the colours flips every feature's sign."""
-    def __init__(self, heroes, teams):
+    """Features: hero×role, ban, team label (blue +1 / red -1), team rating difference, tag count difference (blue - red), and optionally
+    hero pairs (same-side synergy "a+b", opposite-side counter "a>b"). Swapping the colours flips the sign of every feature.
+    `mode` = which team information is used (label / rating / both); `pairs_on` = whether pair features are used."""
+    def __init__(self, heroes, teams, ratings=None, pair_keys=()):
         self.heroes, self.teams = heroes, teams
         self.tags = sorted({t for ps in HERO_PROFILES.values() for p in ps for t in p["tags"]})
-        names = ([f"{h}_{r}" for h in heroes for r in ROLES] + [f"{h}_Ban" for h in heroes] + teams
-                 + [f"{t}_diff" for t in self.tags])  # tag counts as ONE signed difference (blue - red): no side-specific parameters
-        self.idx, self.n = {n: i for i, n in enumerate(names)}, len(names)
+        base = ([f"{h}_{r}" for h in heroes for r in ROLES] + [f"{h}_Ban" for h in heroes] + teams
+                + [f"{t}_diff" for t in self.tags] + ["elo_diff"])  # tag counts as ONE signed difference (blue - red): no side-specific parameters
+        names = base + list(pair_keys)
+        self.idx, self.n_base, self.n_full = {n: i for i, n in enumerate(names)}, len(base), len(names)
+        self.team_cols = np.array([self.idx[t] for t in teams], dtype=int)
+        self.elo_col = self.idx["elo_diff"]
+        self.ratings, self.mode, self.pairs_on = dict(ratings or {}), "label", False
+
+    @property
+    def n(self):
+        """Width of the feature vectors in use (pair features only when switched on)."""
+        return self.n_full if self.pairs_on else self.n_base
+
+    def _elo(self, team):
+        return self.ratings.get(team, 1500.0) if team else 1500.0
 
     def row(self, state, use_team=True):
         """{feature index: value} for one draft state (sparse)."""
@@ -68,17 +119,32 @@ class Featurizer:
             i = self.idx.get(key)
             if i is not None:
                 out[i] = out.get(i, 0) + val
+        lab, elo = use_team and self.mode in ("label", "both"), use_team and self.mode in ("rating", "both")
         for s, sg in (("blue", 1), ("red", -1)):
             d = state[s]
             for r, h in d["picks"].items():
                 put(f"{h}_{r}", sg)
             for h in d["bans"]:
                 put(f"{h}_Ban", sg)
-            if use_team and d["team"]:
+            if lab and d["team"]:
                 put(d["team"], sg)
+        if elo:  # a rating stored in the state (the rating before that game) wins over the current rating
+            e = [(state[s]["elo"] if state[s]["team"] and state[s].get("elo") is not None else self._elo(state[s]["team"])) for s in ("blue", "red")]
+            if e[0] != e[1]:
+                put("elo_diff", (e[0] - e[1]) / 400)
         tb, tr = team_tags(state["blue"]["picks"]), team_tags(state["red"]["picks"])
         for t in set(tb) | set(tr):
             put(f"{t}_diff", tb.get(t, 0) - tr.get(t, 0))
+        if self.pairs_on:
+            for s, sg in (("blue", 1), ("red", -1)):
+                for a, b in itertools.combinations(sorted(state[s]["picks"].values()), 2):
+                    put(f"{a}+{b}", sg)
+            for a in state["blue"]["picks"].values():
+                for b in state["red"]["picks"].values():
+                    if a < b:
+                        put(f"{a}>{b}", 1)
+                    elif b < a:
+                        put(f"{b}>{a}", -1)
         return out
 
     def vec(self, state, use_team=True):
@@ -97,6 +163,51 @@ class Featurizer:
             dat += list(r.values())
             ptr.append(len(ind))
         return csr_matrix((np.array(dat, dtype=np.float32), np.array(ind, dtype=np.int32), np.array(ptr)), shape=(len(ptr) - 1, self.n))
+
+
+def _cfg(f, X, mode, pairs):
+    """A feature matrix built with every column switched on, reduced to one configuration: team information `mode` and hero pairs on/off."""
+    from scipy.sparse import diags
+    X = X if pairs else X[:, :f.n_base]
+    keep = np.ones(X.shape[1], dtype=np.float32)
+    if mode == "label":
+        keep[f.elo_col] = 0
+    elif mode == "rating":
+        keep[f.team_cols] = 0
+    return X @ diags(keep)
+
+
+def shrunk(w, g, prior=5):
+    """Win rate pulled toward 50% (as if every record had `prior` extra wins and losses): a 3-0 record is not 100%."""
+    return (w + prior) / (g + 2 * prior)
+
+
+def _pair(table, a, b):
+    """(games, wins of a) for a pair stored with its alphabetically first hero first."""
+    g, w = table.get((a, b) if a < b else (b, a), (0, 0))
+    return (g, w) if a < b else (g, g - w)
+
+
+def pair_evidence(evid, hero, mates, enemies, enemy_word="", min_games=8, top=2):
+    """Plain-language evidence for `hero` from the pair records: who it beats or struggles against among `enemies`, who it works with among `mates`."""
+    ctr, syn = evid["ctr"], evid["syn"]
+    bits, cs, ss = [], [], []
+    for e in enemies:
+        g, w = _pair(ctr, hero, e)
+        if g >= min_games:
+            cs.append((shrunk(w, g), w, g, e))
+    for m in mates:
+        g, w = _pair(syn, hero, m)
+        if g >= min_games:
+            ss.append((shrunk(w, g), w, g, m))
+    cs.sort(reverse=True)
+    ss.sort(reverse=True)
+    good_c, good_s = [c for c in cs[:top] if c[0] >= .55], [c for c in ss[:top] if c[0] >= .55]
+    bits += [f"beats {enemy_word}{e} ({w}-{g - w})" for sc, w, g, e in good_c]
+    bits += [f"struggles vs {enemy_word}{e} ({w}-{g - w})" for sc, w, g, e in cs[::-1][:1] if sc <= .45 and (sc, w, g, e) not in good_c]
+    bits += [f"works with {m} ({w}-{g - w})" for sc, w, g, m in good_s]
+    bits += [f"weak with {m} ({w}-{g - w})" for sc, w, g, m in ss[::-1][:1] if sc <= .45 and (sc, w, g, m) not in good_s]
+    return "; ".join(bits) if bits else "no strong pair evidence"
 
 
 def _state(r):
@@ -174,62 +285,86 @@ def _label(hl):
     return "Equal weight" if not hl else f"{hl} days"
 
 
-def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150):
-    """Train on `df` (games table). Time order: oldest games train, the next `valid_frac` choose the settings (recency half-life,
-    model type), the newest `test_frac` test the result, so reported numbers come from games that never influenced any choice.
-    half_life: "auto" (try HALF_LIVES), a number of days, or None (equal weights). The chosen model is refit on all games.
-    Also tries regularization strengths (LOGIT_C) for the logistic model.
-    Returns a dict: f, model, name, half_life, C, metrics (incl. baseline and a draft-only row), tried, calibration, counts, dates."""
+def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150, min_pair=20):
+    """Train on `df` (games table). Time order: oldest games train, the next `valid_frac` choose the settings, the newest `test_frac` test the
+    result, so the reported numbers come from games that never influenced any choice. Chosen on the validation games: the recency half-life,
+    which team information to use (label / rating / both), whether to use hero-pair features (heroes that work together or against each other;
+    pairs seen at least `min_pair` times), the regularization strength and the model type. The chosen model is refit on all games.
+    Returns a dict: f, model, name, half_life, C, team_mode, pairs, metrics (incl. baseline and a draft-only row), tried, calibration, counts, dates,
+    plus the evidence used by the suggestions (syn, ctr, team_pool, ratings, elo_pre, hero_stats)."""
     d = df[(df.blue_picks.str.len() == 5) & (df.red_picks.str.len() == 5)].sort_values("date", kind="stable").reset_index(drop=True)
     if len(d) < min_games:
         raise ValueError(f"Need at least {min_games} games with 5 picks per side to train, tune and test the model (found {len(d)}).")
-    heroes = sorted({h for c in ("blue_picks", "red_picks") for l in d[c] for h in l})
-    f = Featurizer(heroes, sorted(set(d.blue) | set(d.red)))
-    states = [_state(r) for r in d.itertuples()]
-    X, X0 = f.matrix(states), f.matrix(states, use_team=False)
-    y = (d.winner == "blue").astype(int).values
     n = len(d)
+    eb, er, ratings, played = elo_history(d)
+    syn, ctr = pair_counts(d)
+    pkeys = [f"{a}+{b}" for (a, b), (g, _) in syn.items() if g >= min_pair] + [f"{a}>{b}" for (a, b), (g, _) in ctr.items() if g >= min_pair]
+    heroes = sorted({h for c in ("blue_picks", "red_picks") for l in d[c] for h in l})
+    f = Featurizer(heroes, sorted(set(d.blue) | set(d.red)), ratings, pkeys)
+    f.mode, f.pairs_on = "both", True  # build every column once; configurations below are cut from this matrix
+    states = [_state(r) for r in d.itertuples()]
+    for st_, a, b in zip(states, eb, er):
+        st_["blue"]["elo"], st_["red"]["elo"] = a, b
+    Xf, X0f = f.matrix(states), f.matrix(states, use_team=False)
+    y = (d.winner == "blue").astype(int).values
     cut_t = int(n * (1 - test_frac))
     cut_v = int(n * (1 - test_frac - valid_frac))
     if cut_v < 50 or cut_t - cut_v < 20 or n - cut_t < 20 or len(set(y[:cut_v])) < 2:
         raise ValueError("Not enough games (or only one winner side) for a train/validation/test split; select more data.")
     W = lambda hl, k: sample_weights(d.date.iloc[:k], hl)
+    cache = {}
+
+    def XC(mode, pairs, draft_only=False):
+        key = (mode, pairs, draft_only)
+        if key not in cache:
+            cache[key] = _cfg(f, X0f if draft_only else Xf, mode, pairs)
+        return cache[key]
 
     def run(kind, hl, Xm, k_fit, lo, hi, C=0.3):  # fit on [:k_fit], score on [lo:hi]
         m = _models(C)[kind].fit(Xm[:k_fit], y[:k_fit], sample_weight=W(hl, k_fit))
         return m, _scores(y[lo:hi], m.predict_proba(Xm[lo:hi])[:, 1])
+    vll = lambda kind, hl, Xm, C=0.3: run(kind, hl, Xm, cut_v, cut_v, cut_t, C)[1]["Log loss"]  # validation log loss
+    tried = []
     cands = HALF_LIVES if half_life == "auto" else (half_life,)
-    rec_rows = [(hl, f"Recency: {_label(hl)}", run("Logistic", hl, X, cut_v, cut_v, cut_t)[1]["Log loss"]) for hl in cands]  # hl stays a Python value: a DataFrame would turn None into NaN
-    hl0 = min(rec_rows, key=lambda t: t[2])[0]
-    rec = pd.DataFrame([{"Setting": s, "Valid log loss": v} for _, s, v in rec_rows])
-    reg = pd.DataFrame([{"C": c, "Setting": f"Regularization C={c} (recency {_label(hl0)})", "Valid log loss": run("Logistic", hl0, X, cut_v, cut_v, cut_t, C=c)[1]["Log loss"]}
-                        for c in LOGIT_C])
-    c_best = float(reg.sort_values("Valid log loss").C.iloc[0])
-    tried = pd.concat([rec[["Setting", "Valid log loss"]], reg[["Setting", "Valid log loss"]]], ignore_index=True)
-    hls = {"Logistic": hl0}
-    valid = {"Logistic": reg["Valid log loss"].min()}
+    rec_rows = [(hl, vll("Logistic", hl, XC("both", False))) for hl in cands]  # hl stays a Python value: a DataFrame would turn None into NaN
+    hl0 = min(rec_rows, key=lambda t: t[1])[0]
+    tried += [(f"Recency: {_label(hl)}", v) for hl, v in rec_rows]
+    tm = {m: vll("Logistic", hl0, XC(m, False)) for m in ("label", "rating", "both")}
+    mode_b = min(tm, key=tm.get)
+    tried += [(f"Team information: {m}", v) for m, v in tm.items()]
+    regs = {(p, c): vll("Logistic", hl0, XC(mode_b, p), c) for p in (False, True) for c in LOGIT_C}
+    c_off = min((c for p, c in regs if not p), key=lambda c: regs[(False, c)])
+    c_on = min((c for p, c in regs if p), key=lambda c: regs[(True, c)])
+    pairs_b = regs[(True, c_on)] < regs[(False, c_off)] - 0.002  # hero pairs only when they clearly help: a tie goes to the simpler model
+    c_best = c_on if pairs_b else c_off
+    tried += [(f"Regularization C={c} (hero pairs {'on' if p else 'off'})", v) for (p, c), v in regs.items()]
+    hls, valid = {"Logistic": hl0}, {"Logistic": regs[(pairs_b, c_best)]}
+    cfgs = {"Logistic": (mode_b, pairs_b)}
     for kind in _models():
         if kind != "Logistic":
-            hls[kind] = hl0
-            valid[kind] = run(kind, hl0, X, cut_v, cut_v, cut_t)[1]["Log loss"]
+            hls[kind], cfgs[kind] = hl0, (mode_b, False)  # trees on thousands of sparse pair columns are slow: no pair features for them
+            valid[kind] = vll(kind, hl0, XC(mode_b, False))
     best = min(valid, key=valid.get)
     Cs = {"Logistic": c_best}
+    f.mode, f.pairs_on = cfgs[best]
+    Xb, X0b = XC(*cfgs[best]), XC(*cfgs[best], True)
     base_p = float(np.average(y[:cut_t], weights=W(None if half_life is None else hls[best], cut_t)))
     rows, preds = [{"Model": "Baseline (always blue win rate)", **_scores(y[cut_t:], np.full(n - cut_t, base_p))}], {}
     for kind in _models():
-        m, sc = run(kind, hls[kind], X, cut_t, cut_t, n, Cs.get(kind, 0.3))
-        preds[kind] = m.predict_proba(X[cut_t:])[:, 1]
+        Xk = XC(*cfgs[kind])
+        m, sc = run(kind, hls[kind], Xk, cut_t, cut_t, n, Cs.get(kind, 0.3))
+        preds[kind] = m.predict_proba(Xk[cut_t:])[:, 1]
         rows.append({"Model": kind, **sc})
-    rows.append({"Model": f"{best} · draft only (team blanked)", **run(best, hls[best], X0, cut_t, cut_t, n, Cs.get(best, 0.3))[1]})
+    rows.append({"Model": f"{best} · draft only (team blanked)", **run(best, hls[best], X0b, cut_t, cut_t, n, Cs.get(best, 0.3))[1]})
     # side level: re-estimate the blue-side offset on the newest 20% of the training window (the same recipe is used for the final model);
     # keep it only if it improves the held-out test
-    m_best = _models(Cs.get(best, 0.3))[best].fit(X[:cut_t], y[:cut_t], sample_weight=W(hls[best], cut_t))
-    s_win = _offset(m_best.predict_proba(X[cut_v:cut_t])[:, 1], y[cut_v:cut_t])
+    m_best = _models(Cs.get(best, 0.3))[best].fit(Xb[:cut_t], y[:cut_t], sample_weight=W(hls[best], cut_t))
+    s_win = _offset(m_best.predict_proba(Xb[cut_v:cut_t])[:, 1], y[cut_v:cut_t])
     sc_plain = _scores(y[cut_t:], preds[best])
-    sc_shift = _scores(y[cut_t:], Shifted(m_best, s_win).predict_proba(X[cut_t:])[:, 1])
+    sc_shift = _scores(y[cut_t:], Shifted(m_best, s_win).predict_proba(Xb[cut_t:])[:, 1])
     use_shift = sc_shift["Log loss"] < sc_plain["Log loss"] - 1e-4
     if use_shift:
-        preds[best] = Shifted(m_best, s_win).predict_proba(X[cut_t:])[:, 1]
+        preds[best] = Shifted(m_best, s_win).predict_proba(Xb[cut_t:])[:, 1]
         for r_ in rows:
             if r_["Model"] == best:
                 r_.update(sc_shift)
@@ -238,9 +373,9 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150):
     cal["bin"] = pd.qcut(cal.p, 5, duplicates="drop")
     cal = cal.groupby("bin", observed=True).agg(**{"Predicted %": ("p", "mean"), "Actual %": ("y", "mean"), "Games": ("y", "size")}).reset_index(drop=True)
     cal[["Predicted %", "Actual %"]] *= 100
-    model = _models(Cs.get(best, 0.3))[best].fit(X, y, sample_weight=sample_weights(d.date, hls[best]))
+    model = _models(Cs.get(best, 0.3))[best].fit(Xb, y, sample_weight=sample_weights(d.date, hls[best]))
     if use_shift:
-        model = Shifted(model, _offset(model.predict_proba(X[cut_t:])[:, 1], y[cut_t:]))
+        model = Shifted(model, _offset(model.predict_proba(Xb[cut_t:])[:, 1], y[cut_t:]))
     # history of each hero in each role (for the suggestion table)
     parts = []
     for s in ("blue", "red"):
@@ -248,11 +383,32 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150):
             parts.append(pd.DataFrame({"Hero": d[f"{s}_picks"].str[k], "Role": r, "win": (d.winner == s).astype(int)}))
     hs = pd.concat(parts).groupby(["Hero", "Role"]).win.agg(Picks="size", Wins="sum")
     hs["Win %"] = hs.Wins / hs.Picks * 100
-    return {"model_oos": Shifted(m_best, s_win) if use_shift else m_best, "side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift), "side_logit": side_logit(f, model),
-            "blue_rate": float(y.mean()), "blue_rate_test": float(y[cut_t:].mean()), "hero_stats": hs.drop(columns="Wins"), "f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "tried": tried, "auto": half_life == "auto", "C": Cs.get(best),
+    # what each team has played lately (its last 60 games): {team: {hero: (picks, wins)}}
+    tp = []
+    for s in ("blue", "red"):
+        tp.append(pd.DataFrame({"team": d[s].values, "i": np.arange(n), "picks": d[f"{s}_picks"].values, "win": (d.winner == s).astype(int).values}))
+    G = pd.concat(tp).sort_values("i")
+    G = G[G.groupby("team").cumcount(ascending=False) < 60].explode("picks").groupby(["team", "picks"]).win.agg(["size", "sum"])
+    pool = {}
+    for (t, h), (g_, w_) in zip(G.index, G.values):
+        pool.setdefault(t, {})[h] = (int(g_), int(w_))
+    elo_pre = {(b, r, tuple(bp), tuple(rp)): (float(x), float(z)) for b, r, bp, rp, x, z in zip(d.blue, d.red, d.blue_picks, d.red_picks, eb, er)}
+    return {"model_oos": Shifted(m_best, s_win) if use_shift else m_best, "side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift),
+            "side_logit": side_logit(f, model), "blue_rate": float(y.mean()), "blue_rate_test": float(y[cut_t:].mean()), "hero_stats": hs.drop(columns="Wins"),
+            "f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "auto": half_life == "auto", "C": Cs.get(best),
+            "tried": pd.DataFrame(tried, columns=["Setting", "Valid log loss"]), "team_mode": f.mode, "pairs": f.pairs_on,
+            "ratings": ratings, "games_played": played, "syn": syn, "ctr": ctr, "team_pool": pool, "elo_pre": elo_pre,
             "n_all": n, "n_train": cut_t, "n_valid": cut_t - cut_v, "n_test": n - cut_t, "date_min": d.date.min(), "date_max": d.date.max(),
-            "test_from": d.date.iloc[cut_t], "half_life": hls[best], "baseline_p": base_p,
-            "acc": {r["Model"]: r["Accuracy"] for r in rows}}
+            "test_from": d.date.iloc[cut_t], "half_life": hls[best], "baseline_p": base_p, "acc": {r["Model"]: r["Accuracy"] for r in rows}}
+
+
+def with_elo(state, elo_pre):
+    """Attach the pre-game team ratings of a historical game (replay), so it is not judged with ratings that already include its own result."""
+    key = (state["blue"]["team"], state["red"]["team"], tuple(state["blue"]["picks"].values()), tuple(state["red"]["picks"].values()))
+    if key in elo_pre:
+        state = copy.deepcopy(state)
+        state["blue"]["elo"], state["red"]["elo"] = elo_pre[key]
+    return state
 
 
 def train(df):
@@ -270,11 +426,13 @@ def can_play(h, r):
     return not ps or any(p["primary_role"] == r for p in ps)
 
 
-def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True, s0=0.0, stats=None, min_picks=0, roles=None):
+def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True, s0=0.0, stats=None, min_picks=0, roles=None, evid=None, pools=None, min_pool=0):
     """PICK: the hero+role that raises `side`'s win probability most. BAN: the heroes that would hurt `side` most if the opponent got them.
     s0 = blue-side level to remove (0 = keep it). stats = fit()['hero_stats'] (Picks and Win % per hero and role); heroes with fewer than
     `min_picks` picks in that role are skipped, because the model can only guess about them.
-    Columns: Hero, Role, win probability, change vs the current draft (pts), Picks, Win % in role."""
+    evid = {"syn", "ctr"} pair records (fit()['syn'], fit()['ctr']): adds a "Why" column. pools = fit()['team_pool']: adds the picks and win rate
+    of the team that will play the hero (the opponent for a ban) over its last 60 games; min_pool > 0 keeps only heroes it has played that often.
+    Columns: Hero, Role, win probability, change vs the current draft (pts), Picks, Win % in role (+ Team picks, Team win %, Why when asked)."""
     tgt = side if phase == "PICK" else ("red" if side == "blue" else "blue")
     cands = [(h, r) for h in avail for r in ROLES
              if r not in state[tgt]["picks"] and (roles is None or r in roles) and (not strict_roles or can_play(h, r))]
@@ -296,15 +454,30 @@ def suggest(f, model, state, side, phase, avail, k=8, strict_roles=True, s0=0.0,
     else:
         d["Picks"], d["Win %"] = 0, np.nan
     d = d[d.Picks >= min_picks] if min_picks else d
+    pool = (pools or {}).get(state[tgt]["team"]) if state[tgt]["team"] else None
+    if pool is not None:
+        d["Team picks"] = [pool.get(h, (0, 0))[0] for h in d.Hero]
+        d["Team win %"] = [pool[h][1] / pool[h][0] * 100 if h in pool and pool[h][0] else np.nan for h in d.Hero]
+        d = d[d["Team picks"] >= min_pool] if min_pool else d
     if d.empty:
         return pd.DataFrame()
     if phase == "PICK":
         d["Change (pts)"] = d.p - cur
         out = d.loc[d.groupby("Hero").p.idxmax()].nlargest(k, "p").rename(columns={"p": "Win prob %", "Win %": "Win % in role"})
-        return out[["Hero", "Role", "Win prob %", "Change (pts)", "Picks", "Win % in role"]].reset_index(drop=True)
-    d["Cost (pts)"] = cur - d.p
-    out = d.loc[d.groupby("Hero").p.idxmin()].nlargest(k, "Cost (pts)").rename(columns={"p": "Win prob % if opponent gets it", "Win %": "Win % in role"})
-    return out[["Hero", "Role", "Win prob % if opponent gets it", "Cost (pts)", "Picks", "Win % in role"]].reset_index(drop=True)
+        cols = ["Hero", "Role", "Win prob %", "Change (pts)", "Picks", "Win % in role"]
+    else:
+        d["Cost (pts)"] = cur - d.p
+        out = d.loc[d.groupby("Hero").p.idxmin()].nlargest(k, "Cost (pts)").rename(columns={"p": "Win prob % if opponent gets it", "Win %": "Win % in role"})
+        cols = ["Hero", "Role", "Win prob % if opponent gets it", "Cost (pts)", "Picks", "Win % in role"]
+    if pool is not None:
+        cols += ["Team picks", "Team win %"]
+    if evid is not None:
+        other = "red" if tgt == "blue" else "blue"
+        mates, enemies = list(state[tgt]["picks"].values()), list(state[other]["picks"].values())
+        word = "" if phase == "PICK" else "your "
+        out = out.assign(Why=[pair_evidence(evid, h, mates, enemies, word) for h in out.Hero])
+        cols.append("Why")
+    return out[cols].reset_index(drop=True)
 
 
 def explain(picks):

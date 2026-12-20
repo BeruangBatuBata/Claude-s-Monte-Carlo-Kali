@@ -51,3 +51,5 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 4. PARTLY DONE explained suggestions (gain, picks, win % in role, min history); still open: counters/synergy reasons, team hero pool filter
 5. Model upgrades (team rating instead of team label, counter/synergy pair features)
 6. Real pick/ban order mode: blocked, the data has no pick order (only final picks and bans)
+
+- DONE v5: team rating + hero-pair features chosen on validation, 'Why' evidence and team hero pool in suggestions. Next ideas: tune Elo K/ramp on validation, player-level data if a source appears, check on real data which options were chosen

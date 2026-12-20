@@ -185,7 +185,7 @@ GUIDE = """
 
 **3. Playoff Odds.** Choose a tournament and stages, set the format (single table/groups) and the brackets, then run the simulation. Move the *Simulation time point* back to see mid-season odds, and change series results under *Scenarios* to test what-ifs.
 
-**4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
+**4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions, each with a short "Why" from past games (how the hero did against the heroes already picked and with its own side's picks) and, once you choose a team, that team's own record with the hero. Team strength comes from a rating built from results, not only the team name. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
 
 **5. Draft Replay.** Pick a finished game and see what each hero was worth compared with a typical pick in its role, where a different pick would have helped most, and how the win probability builds up as the draft fills.
 
@@ -693,6 +693,7 @@ def draft():
     rec = "equal weight" if not res["half_life"] else f"{res['half_life']:.0f}-day half-life"
     st.caption(f"{best} model · trained on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
                f" · recency: {rec}{' (chosen automatically)' if res.get('auto') else ''}"
+               f" · team information: {res['team_mode']} · hero pairs: {'on' if res['pairs'] else 'off'}"
                + (" · all cached tournaments" if mode == modes[0] and fp else " · your current selection"))
     _reliability(res)
     miss = [h for h in f.heroes if h not in dm.CURATED_PROFILES]
@@ -717,6 +718,10 @@ def draft():
                   for r in dm.ROLES}
             bans = st.multiselect("Ban", opts(f"{s}_bans"), max_selections=5, key=f"{s}_bans")
             state[s] = {"picks": {r: h for r, h in pk.items() if h}, "bans": bans, "team": team or ""}
+    if res["team_mode"] in ("rating", "both") and (state["blue"]["team"] or state["red"]["team"]):
+        rt = lambda t: f"{res['ratings'].get(t, 1500):.0f}" if t else "-"
+        st.caption(f"Team rating from results (1500 = average; a team counts fully after 10 games): "
+                   f"{state['blue']['team'] or '—'} {rt(state['blue']['team'])} · {state['red']['team'] or '—'} {rt(state['red']['team'])}.")
     neutral = st.toggle("Side-neutral probabilities", value=True, key="draft_neutral",
                         help="On: the blue-side advantage is removed, so an empty draft is 50/50 and the numbers show how strong one draft is against the other. "
                              "Off: the model's raw probability, which includes the blue-side advantage seen in the data.")
@@ -743,18 +748,31 @@ def draft():
     c3, c4 = st.columns(2)
     strict = c3.toggle("Limit to heroes' usual roles", value=True)
     mn = c4.slider("Minimum history (picks in that role)", 0, 50, 10, help="Heroes with fewer picks in that role are not suggested: the model has little to learn from for them.")
-    sg = dm.suggest(f, model, state, side, phase, [h for h in f.heroes if h not in used], strict_roles=strict, s0=s0, stats=res["hero_stats"], min_picks=mn)
+    tgt_team = state[side if phase == "PICK" else ("red" if side == "blue" else "blue")]["team"]
+    min_pool = 0
+    if tgt_team:
+        if st.toggle(f"Only heroes {tgt_team} has played recently (its last 60 games)", value=False, key="sg_pool",
+                     help="Keeps suggestions realistic: heroes the team has never played in its recent games are hidden."):
+            min_pool = st.slider("Minimum recent picks by that team", 1, 10, 2, key="sg_pool_min")
+    else:
+        st.caption("Choose the team above to see its own record with each hero and to limit suggestions to heroes it plays.")
+    sg = dm.suggest(f, model, state, side, phase, [h for h in f.heroes if h not in used], strict_roles=strict, s0=s0, stats=res["hero_stats"], min_picks=mn,
+                    evid={"syn": res["syn"], "ctr": res["ctr"]}, pools=res["team_pool"], min_pool=min_pool)
     if sg.empty:
         st.info("No suggestion fits these filters. Lower the minimum history or untick the role limit.")
     else:
         pc = sg.columns[2]
         st.dataframe(sg, hide_index=True, width="stretch", column_config={
-            pc: pct(pc), "Win % in role": pct("Win % in role"),
+            pc: pct(pc), "Win % in role": pct("Win % in role"), "Team win %": pct("Team win %"),
+            "Team picks": st.column_config.NumberColumn("Team picks", help="Times the team that would play this hero (the opponent, for a ban) picked it in its last 60 games."),
+            "Why": st.column_config.TextColumn("Why", width="large", help="From the games in the data: records of this hero against the heroes already picked on the other side, "
+                                                                          "and together with the heroes already picked on its own side (wins-losses, at least 8 games)."),
             sg.columns[3]: st.column_config.NumberColumn(sg.columns[3], format="%+.1f",
                                                          help="Pick: how much your win probability rises if you take this hero. Ban: how much it would drop if the opponent took it."),
             "Picks": st.column_config.NumberColumn("Picks", help="Times this hero was played in this role in the training data.")})
         st.caption("Ordered by the biggest gain for you" if phase == "PICK" else "Ordered by the biggest loss for you if the opponent gets the hero"
-                   " · one step ahead: it does not predict what the opponent will take next · a hero with a low Picks count is a guess, not a pattern.")
+                   " · one step ahead: it does not predict what the opponent will take next · a hero with a low Picks count is a guess, not a pattern · "
+                   "'Why' is evidence from past games (records of 8+ games), not a rule: the win probability comes from the model.")
 
 
 def _trained():
@@ -793,7 +811,7 @@ def replay():
     i = c2.selectbox("Game (newest first)", range(len(games)), key="rp_game",
                      format_func=lambda k: f"{games[k].date:%d %b %Y} · {games[k].blue} 🔵 vs 🔴 {games[k].red} · {won(games[k])} won")
     row = games[i]
-    state, names = dm._state(row), {"blue": row.blue, "red": row.red}
+    state, names = dm.with_elo(dm._state(row), res["elo_pre"]), {"blue": row.blue, "red": row.red}  # pre-game team ratings, not today's
     c3, c4, c5 = st.columns(3)
     use_team = c3.toggle("Include team strength", value=True, key="rp_use_team", help="Off: judge the heroes and bans only, as if the teams were unknown.")
     neutral = c4.toggle("Side-neutral probabilities", value=True, key="rp_neutral", help="Removes the blue-side advantage, as on the Drafting Assistant page.")
