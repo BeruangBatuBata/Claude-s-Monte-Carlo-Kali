@@ -185,7 +185,7 @@ GUIDE = """
 
 **3. Playoff Odds.** Choose a tournament and stages, set the format (single table/groups) and the brackets, then run the simulation. Move the *Simulation time point* back to see mid-season odds, and change series results under *Scenarios* to test what-ifs.
 
-**4. Drafting Assistant.** Fill in picks per role and bans for both sides. Two win probabilities are shown (with and without team history), plus series score odds and pick/ban suggestions, each with a short "Why" from past games (how the hero did against the heroes already picked and with its own side's picks) and, once you choose a team, that team's own record with the hero. Team strength comes from a rating built from results, not only the team name. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
+**4. Drafting Assistant.** Pick the two teams, then follow the draft turn by turn (tournament or ranked order): the page knows whose turn it is, suggests the best pick or ban for that side (one click locks it in) and shows two win probabilities (with and without team history). A manual board is still available. The Analysis tab has series score odds, composition notes and what each pick was worth; the Model tab shows how the model was trained and how reliable it is. Each suggestion comes with a short "Why" from past games (how the hero did against the heroes already picked and with its own side's picks) and, once you choose a team, that team's own record with the hero. Team strength comes from a rating built from results, not only the team name. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
 
 **5. Draft Replay.** Pick a finished game and see what each hero was worth compared with a typical pick in its role, where a different pick would have helped most, and how the win probability builds up as the draft fills.
 
@@ -668,8 +668,46 @@ def _reliability(res):
                          column_config={"Valid log loss": st.column_config.NumberColumn(format="%.4f")})
 
 
-def draft():
-    st.title("Drafting Assistant")
+# ---------- Drafting Assistant: turn-by-turn draft room ----------
+def _dr_actions():
+    return st.session_state.setdefault("dr_actions", [])
+
+
+def _dr_steps():
+    return dm.DRAFT_FORMATS[st.session_state.get("dr_format", dm.DEFAULT_FORMAT)]
+
+
+def _dr_lock(hero, role=None):
+    """Callback: the side whose turn it is takes `hero` (a ban, or a pick in `role`)."""
+    acts, steps = _dr_actions(), _dr_steps()
+    if hero and len(acts) < len(steps):
+        side, kind = steps[len(acts)]
+        if kind == "ban" or role:
+            acts.append({"side": side, "kind": kind, "hero": hero, "role": role if kind == "pick" else None})
+
+
+def _dr_undo():
+    if _dr_actions():
+        _dr_actions().pop()
+
+
+def _dr_reset():
+    _dr_actions().clear()
+
+
+def _dr_swap_teams():
+    ss = st.session_state
+    ss["blue_team"], ss["red_team"] = ss.get("red_team"), ss.get("blue_team")
+
+
+def _dr_next_game():
+    """Next game of a series: sides swap, so the teams swap colours and the draft starts again."""
+    _dr_reset()
+    _dr_swap_teams()
+
+
+def _model_panel():
+    """Model tab: what the model is trained on, how reliable it is. Returns (training result, side-neutral flag) or None."""
     fp = hero_sync.data_fingerprint("data")
     c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
     modes = (["All cached tournaments"] if fp else []) + ["My current selection"]
@@ -688,13 +726,19 @@ def draft():
         res = _fit_auto(fp, hl) if mode == modes[0] and fp else _fit_sel(df, hl)
     except ValueError as e:
         st.warning(str(e))
-        return
-    f, model, best = res["f"], res["model"], res["name"]
+        return None
+    f, best = res["f"], res["name"]
     rec = "equal weight" if not res["half_life"] else f"{res['half_life']:.0f}-day half-life"
     st.caption(f"{best} model · trained on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
                f" · recency: {rec}{' (chosen automatically)' if res.get('auto') else ''}"
                f" · team information: {res['team_mode']} · hero pairs: {'on' if res['pairs'] else 'off'}"
                + (" · all cached tournaments" if mode == modes[0] and fp else " · your current selection"))
+    neutral = st.toggle("Side-neutral probabilities", value=True, key="draft_neutral",
+                        help="On: the blue-side advantage is removed, so an empty draft is 50/50 and the numbers show how strong one draft is against the other. "
+                             "Off: the model's raw probability, which includes the blue-side advantage seen in the data.")
+    if neutral:
+        st.caption(f"Blue side advantage in the model: {float(dm._sig(res['side_logit'])) * 100 - 50:+.1f} pts (blue won {res['blue_rate']:.1%} of all games, "
+                   f"{res['blue_rate_test']:.1%} of the newest ones){'; re-estimated on the newest games' if res.get('side_corrected') else ''}. It is removed from the numbers.")
     _reliability(res)
     miss = [h for h in f.heroes if h not in dm.CURATED_PROFILES]
     if not dm.CURATED_PROFILES:
@@ -705,6 +749,11 @@ def draft():
                    + (f"{n_new} use an auto-generated draft (role only, no tags)" if n_new else "")
                    + (", " if n_new and n_var else "") + (f"{n_var} are spelling variants of a curated hero (profile copied)" if n_var else "")
                    + ("." if n_new or n_var else "Add them to hero_data.py."))
+    return res, neutral
+
+
+def _manual_board(f):
+    """The free board: every pick and ban chosen by hand, in any order. Returns (state, heroes already used)."""
     keys = [f"{s}_{r}" for s in ("blue", "red") for r in dm.ROLES] + ["blue_bans", "red_bans"]
     flat = lambda v: v if isinstance(v, list) else ([v] if v else [])
     used = {h for k in keys for h in flat(st.session_state.get(k))}
@@ -713,66 +762,158 @@ def draft():
     for col, s, icon in zip(st.columns(2), ("blue", "red"), ("🔵", "🔴")):
         with col.container(border=True):
             st.subheader(f"{icon} {s.title()}")
-            team = st.selectbox("Team", f.teams, index=None, placeholder="Optional", key=f"{s}_team")
-            pk = {r: st.selectbox(r, opts(f"{s}_{r}"), index=None, placeholder="Select hero", key=f"{s}_{r}")
-                  for r in dm.ROLES}
+            pk = {r: st.selectbox(r, opts(f"{s}_{r}"), index=None, placeholder="Select hero", key=f"{s}_{r}") for r in dm.ROLES}
             bans = st.multiselect("Ban", opts(f"{s}_bans"), max_selections=5, key=f"{s}_bans")
-            state[s] = {"picks": {r: h for r, h in pk.items() if h}, "bans": bans, "team": team or ""}
-    if res["team_mode"] in ("rating", "both") and (state["blue"]["team"] or state["red"]["team"]):
-        rt = lambda t: f"{res['ratings'].get(t, 1500):.0f}" if t else "-"
-        st.caption(f"Team rating from results (1500 = average; a team counts fully after 10 games): "
-                   f"{state['blue']['team'] or '—'} {rt(state['blue']['team'])} · {state['red']['team'] or '—'} {rt(state['red']['team'])}.")
-    neutral = st.toggle("Side-neutral probabilities", value=True, key="draft_neutral",
-                        help="On: the blue-side advantage is removed, so an empty draft is 50/50 and the numbers show how strong one draft is against the other. "
-                             "Off: the model's raw probability, which includes the blue-side advantage seen in the data.")
-    s0 = res["side_logit"] if neutral else 0.0
-    p, q = (float(dm.neutralize(dm.p_blue(f, model, state, ut), s0)) for ut in (True, False))
-    if neutral:
-        st.caption(f"Blue side advantage in the model: {float(dm._sig(res['side_logit'])) * 100 - 50:+.1f} pts (blue won {res['blue_rate']:.1%} of all games, "
-                   f"{res['blue_rate_test']:.1%} of the newest ones){'; re-estimated on the newest games' if res.get('side_corrected') else ''}. It is removed from the numbers below.")
-    for col, (lab, v) in zip(st.columns(2), [("Draft + team history", p), ("Draft only (team blanked)", q)]):
+            state[s] = {"picks": {r: h for r, h in pk.items() if h}, "bans": bans, "team": st.session_state.get(f"{s}_team") or ""}
+    return state, used
+
+
+def _board_view(state, acting=None):
+    """Read-only board: picks by role and bans of both sides; the side whose turn it is is marked."""
+    for col, s, icon in zip(st.columns(2), ("blue", "red"), ("🔵", "🔴")):
         with col.container(border=True):
-            st.caption(lab)
-            st.progress(v, text=f"🔵 {v:.0%}  ·  🔴 {1 - v:.0%}")
-    n = st.segmented_control("Series format", [1, 3, 5, 7], default=3, format_func=lambda x: f"BO{x}") or 3
-    sp = dm.series_probs(p, n)
-    st.altair_chart(bars(pd.DataFrame({"Skor (Blue-Red)": list(sp), "Probability %": [v * 100 for v in sp.values()]}),
-                         "Skor (Blue-Red)", "Probability %", horizontal=False, h=220), width="stretch")
-    with st.expander("Composition notes"):
-        for col, s in zip(st.columns(2), ("blue", "red")):
-            col.markdown(f"**{s.title()}**\n\n" + "\n\n".join(dm.explain(state[s]["picks"])))
-    st.subheader("Suggestions")
-    c1, c2 = st.columns(2)
-    phase = c1.segmented_control("I want to", ["PICK", "BAN"], default="PICK", format_func=lambda x: "Pick a hero" if x == "PICK" else "Ban a hero", key="sg_phase") or "PICK"
-    side = c2.segmented_control("I am playing", ["blue", "red"], default="blue", format_func=lambda x: "🔵 Blue" if x == "blue" else "🔴 Red", key="sg_side") or "blue"
-    c3, c4 = st.columns(2)
-    strict = c3.toggle("Limit to heroes' usual roles", value=True)
-    mn = c4.slider("Minimum history (picks in that role)", 0, 50, 10, help="Heroes with fewer picks in that role are not suggested: the model has little to learn from for them.")
+            st.markdown(f"**{icon} {s.title()}{' · ' + state[s]['team'] if state[s]['team'] else ''}{'  ▶ to act' if acting == s else ''}**")
+            st.markdown("  \n".join(f"{r}: **{state[s]['picks'].get(r, '—')}**" for r in dm.ROLES))
+            st.caption("Bans: " + (", ".join(state[s]["bans"]) or "—"))
+
+
+def _suggestion_panel(f, res, state, used, side, phase, s0, quick):
+    """Suggestions for `side` doing `phase` (PICK or BAN). quick=True adds one-click buttons that lock the suggestion in."""
+    filt, qbox, table = st.expander("Suggestion filters"), st.container(), st.container()
     tgt_team = state[side if phase == "PICK" else ("red" if side == "blue" else "blue")]["team"]
-    min_pool = 0
-    if tgt_team:
-        if st.toggle(f"Only heroes {tgt_team} has played recently (its last 60 games)", value=False, key="sg_pool",
-                     help="Keeps suggestions realistic: heroes the team has never played in its recent games are hidden."):
-            min_pool = st.slider("Minimum recent picks by that team", 1, 10, 2, key="sg_pool_min")
-    else:
-        st.caption("Choose the team above to see its own record with each hero and to limit suggestions to heroes it plays.")
-    sg = dm.suggest(f, model, state, side, phase, [h for h in f.heroes if h not in used], strict_roles=strict, s0=s0, stats=res["hero_stats"], min_picks=mn,
-                    evid={"syn": res["syn"], "ctr": res["ctr"]}, pools=res["team_pool"], min_pool=min_pool)
+    with filt:
+        strict = st.toggle("Limit to heroes' usual roles", value=True, key="sg_strict")
+        mn = st.slider("Minimum history (picks in that role)", 0, 50, 10, key="sg_min",
+                       help="Heroes with fewer picks in that role are not suggested: the model has little to learn from for them.")
+        min_pool = 0
+        if tgt_team:
+            if st.toggle(f"Only heroes {tgt_team} has played recently (its last 60 games)", value=False, key="sg_pool",
+                         help="Keeps suggestions realistic: heroes the team has never played in its recent games are hidden."):
+                min_pool = st.slider("Minimum recent picks by that team", 1, 10, 2, key="sg_pool_min")
+        else:
+            st.caption("Choose that side's team to see its own record with each hero and to limit suggestions to heroes it plays.")
+    sg = dm.suggest(f, res["model"], state, side, phase, [h for h in f.heroes if h not in used], strict_roles=strict, s0=s0, stats=res["hero_stats"],
+                    min_picks=mn, evid={"syn": res["syn"], "ctr": res["ctr"]}, pools=res["team_pool"], min_pool=min_pool)
     if sg.empty:
-        st.info("No suggestion fits these filters. Lower the minimum history or untick the role limit.")
-    else:
-        pc = sg.columns[2]
+        with table:
+            st.info("No suggestion fits these filters. Lower the minimum history or untick the role limit.")
+        return sg
+    if quick:
+        with qbox:
+            st.caption("One click takes it:")
+            for col, (i, r) in zip(st.columns(min(5, len(sg))), sg.head(5).iterrows()):
+                col.button(f"{r.Hero} · {r.Role}" if phase == "PICK" else f"Ban {r.Hero}", key=f"dr_q_{len(_dr_actions())}_{i}",
+                           on_click=_dr_lock, args=(r.Hero, r.Role if phase == "PICK" else None), width="stretch")
+    pc = sg.columns[2]
+    with table:
         st.dataframe(sg, hide_index=True, width="stretch", column_config={
             pc: pct(pc), "Win % in role": pct("Win % in role"), "Team win %": pct("Team win %"),
             "Team picks": st.column_config.NumberColumn("Team picks", help="Times the team that would play this hero (the opponent, for a ban) picked it in its last 60 games."),
             "Why": st.column_config.TextColumn("Why", width="large", help="From the games in the data: records of this hero against the heroes already picked on the other side, "
                                                                           "and together with the heroes already picked on its own side (wins-losses, at least 8 games)."),
             sg.columns[3]: st.column_config.NumberColumn(sg.columns[3], format="%+.1f",
-                                                         help="Pick: how much your win probability rises if you take this hero. Ban: how much it would drop if the opponent took it."),
+                                                         help="Pick: how much the win probability of the acting side rises with this hero. Ban: how much it would drop if the opponent took it."),
             "Picks": st.column_config.NumberColumn("Picks", help="Times this hero was played in this role in the training data.")})
-        st.caption("Ordered by the biggest gain for you" if phase == "PICK" else "Ordered by the biggest loss for you if the opponent gets the hero"
-                   " · one step ahead: it does not predict what the opponent will take next · a hero with a low Picks count is a guess, not a pattern · "
+        st.caption("Ordered by the biggest gain" if phase == "PICK" else "Ordered by the biggest loss if the opponent gets the hero")
+        st.caption("One step ahead: it does not predict what the opponent takes next · a hero with a low Picks count is a guess, not a pattern · "
                    "'Why' is evidence from past games (records of 8+ games), not a rule: the win probability comes from the model.")
+    return sg
+
+
+def _analysis_tab(f, res, state, s0, p):
+    """Analysis tab: team ratings, series odds, composition, what drives the draft, and a review once all ten picks are in."""
+    if res["team_mode"] in ("rating", "both") and (state["blue"]["team"] or state["red"]["team"]):
+        rt = lambda t: f"{res['ratings'].get(t, 1500):.0f}" if t else "-"
+        st.caption(f"Team rating from results (1500 = average; a team counts fully after 10 games): "
+                   f"{state['blue']['team'] or '—'} {rt(state['blue']['team'])} · {state['red']['team'] or '—'} {rt(state['red']['team'])}.")
+    n = st.segmented_control("Series format", [1, 3, 5, 7], default=3, format_func=lambda x: f"BO{x}", key="dr_bo") or 3
+    sp = dm.series_probs(p, n)
+    st.altair_chart(bars(pd.DataFrame({"Skor (Blue-Red)": list(sp), "Probability %": [v * 100 for v in sp.values()]}),
+                         "Skor (Blue-Red)", "Probability %", horizontal=False, h=220), width="stretch")
+    st.markdown("**Composition notes**")
+    for col, s in zip(st.columns(2), ("blue", "red")):
+        col.markdown(f"**{s.title()}**\n\n" + "\n\n".join(dm.explain(state[s]["picks"])))
+    if any(state[s]["picks"] or state[s]["bans"] for s in ("blue", "red")):
+        st.markdown("**What each pick, ban and team is worth in this draft**")
+        _, ct = dm.contributions(f, res["model"], state, s0, True, res["hero_stats"], 10)
+        st.dataframe(ct, hide_index=True, width="stretch", column_config={"Effect (pts)": st.column_config.NumberColumn("Effect (pts)", format="%+.1f")})
+        st.caption("Points of win probability for its own side, compared with a typical pick in that role (a ban or team: compared with not having it). "
+                   "Association from past games, not proof of cause.")
+    if all(len(state[s]["picks"]) == 5 for s in ("blue", "red")):
+        st.markdown("**Where a different pick would have helped most**")
+        rv = dm.review(f, res["model"], state, s0, res["hero_stats"], 10, True)
+        st.dataframe(rv, hide_index=True, width="stretch")
+
+
+def draft():
+    st.title("Drafting Assistant")
+    t_draft, t_an, t_model = st.tabs(["🎯 Draft", "📊 Analysis", "⚙️ Model"])
+    with t_model:
+        out = _model_panel()
+    if out is None:
+        with t_draft:
+            st.warning("The model is not ready: see the Model tab.")
+        return
+    res, neutral = out
+    f, model = res["f"], res["model"]
+    s0 = res["side_logit"] if neutral else 0.0
+    with t_draft:
+        top = st.columns([3, 3, 1, 4], vertical_alignment="bottom")
+        top[0].selectbox("🔵 Blue team", f.teams, index=None, placeholder="Optional", key="blue_team")
+        top[1].selectbox("🔴 Red team", f.teams, index=None, placeholder="Optional", key="red_team")
+        top[2].button("⇄", help="Swap the two teams (blue becomes red and the other way round)", on_click=_dr_swap_teams, width="stretch")
+        way = top[3].segmented_control("Input", ["Step by step", "Manual board"], default="Step by step", key="dr_input",
+                                       help="Step by step follows the real draft order and knows whose turn it is. Manual board lets you fill any pick or ban in any order.") or "Step by step"
+        bt, rt_ = st.session_state.get("blue_team") or "", st.session_state.get("red_team") or ""
+        if way == "Manual board":
+            state, used = _manual_board(f)
+            acting, steps, acts = None, [], []
+        else:
+            fm = st.selectbox("Draft order", list(dm.DRAFT_FORMATS), key="dr_format", on_change=_dr_reset,
+                              help="Tournament order as documented by public draft tools (bans 3+3, 6 picks, bans 2+2, 4 picks). Check it against your league's rulebook. "
+                                   "Changing it restarts the draft.")
+            steps, acts = dm.DRAFT_FORMATS[fm], _dr_actions()
+            state, used = dm.board_state(acts, bt, rt_), {a["hero"] for a in acts}
+            done = len(acts) >= len(steps)
+            acting = None if done else steps[len(acts)][0]
+            b1, b2, b3 = st.columns(3)
+            b1.button("↩ Undo last", on_click=_dr_undo, disabled=not acts, width="stretch")
+            b2.button("🗑 Reset draft", on_click=_dr_reset, disabled=not acts, width="stretch")
+            b3.button("🔄 Next game (swap sides)", on_click=_dr_next_game, width="stretch",
+                      help="New draft with the two teams on the opposite colours, as in a series.")
+            if done:
+                st.success("Draft complete. The Analysis tab shows what each pick was worth and where a different pick would have helped most.")
+            else:
+                st.progress(len(acts) / len(steps), text=f"Step {len(acts) + 1} of {len(steps)} · "
+                                                         f"{'🔵' if acting == 'blue' else '🔴'} {dm.step_label(steps, len(acts))}")
+        _board_view(state, acting)
+        p, q = (float(dm.neutralize(dm.p_blue(f, model, state, ut), s0)) for ut in (True, False))
+        for col, (lab, v) in zip(st.columns(2), [("Draft + team history", p), ("Draft only (team blanked)", q)]):
+            col.progress(v, text=f"{lab}: 🔵 {v:.0%}  ·  🔴 {1 - v:.0%}")
+        if neutral:
+            st.caption("Side-neutral: the blue-side advantage is removed (switch in the Model tab).")
+        if way == "Manual board":
+            c1, c2 = st.columns(2)
+            phase = c1.segmented_control("I want to", ["PICK", "BAN"], default="PICK", format_func=lambda x: "Pick a hero" if x == "PICK" else "Ban a hero", key="sg_phase") or "PICK"
+            side = c2.segmented_control("I am playing", ["blue", "red"], default="blue", format_func=lambda x: "🔵 Blue" if x == "blue" else "🔴 Red", key="sg_side") or "blue"
+            st.subheader("Suggestions")
+            _suggestion_panel(f, res, state, used, side, phase, s0, quick=False)
+        elif acting:
+            kind = steps[len(acts)][1]
+            icon = "🔵" if acting == "blue" else "🔴"
+            st.subheader(f"{icon} {acting.title()} {'picks' if kind == 'pick' else 'bans'} now")
+            avail = [h for h in f.heroes if h not in used]
+            c1, c2, c3 = st.columns([3, 2, 2], vertical_alignment="bottom")
+            hero = c1.selectbox("Hero", avail, index=None, placeholder="Search a hero", key=f"dr_hero_{len(acts)}")
+            role = None
+            if kind == "pick":
+                open_r = [r for r in dm.ROLES if r not in state[acting]["picks"]]
+                dflt = dm.best_role(hero, state[acting]["picks"], res["hero_stats"]) if hero else None
+                role = c2.selectbox("Role", open_r, index=open_r.index(dflt) if dflt in open_r else 0, key=f"dr_role_{len(acts)}_{hero}")
+            c3.button("🔒 Lock in", type="primary", on_click=_dr_lock, args=(hero, role), disabled=not hero, width="stretch")
+            _suggestion_panel(f, res, state, used, acting, "PICK" if kind == "pick" else "BAN", s0, quick=True)
+    with t_an:
+        _analysis_tab(f, res, state, s0, p)
 
 
 def _trained():

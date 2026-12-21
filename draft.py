@@ -512,6 +512,47 @@ def series_probs(p, n=3):
 
 
 # ---------- draft replay / review ----------
+# ---------- draft order: who acts at each step ----------
+# Tournament (MPL / M-series) order as publicly documented by draft-practice tools: bans 3+3 alternating, 6 picks (B1, R1-R2, B2-B3, R3),
+# bans 2+2 starting with Red, 4 picks (R4, B4-B5, R5). Check it against the rulebook of your league. Ranked: 5 bans each, then snake picks.
+_MPL = ([("blue", "ban"), ("red", "ban")] * 3
+        + [("blue", "pick"), ("red", "pick"), ("red", "pick"), ("blue", "pick"), ("blue", "pick"), ("red", "pick")]
+        + [("red", "ban"), ("blue", "ban"), ("red", "ban"), ("blue", "ban")]
+        + [("red", "pick"), ("blue", "pick"), ("blue", "pick"), ("red", "pick")])
+_RANKED = ([("blue", "ban"), ("red", "ban")] * 5
+           + [("blue", "pick"), ("red", "pick"), ("red", "pick"), ("blue", "pick"), ("blue", "pick"),
+              ("red", "pick"), ("red", "pick"), ("blue", "pick"), ("blue", "pick"), ("red", "pick")])
+DRAFT_FORMATS = {"MPL / M-series (tournament)": _MPL, "Ranked (5 bans, then picks)": _RANKED}
+DEFAULT_FORMAT = "MPL / M-series (tournament)"
+
+
+def step_label(steps, i):
+    """e.g. 'Red pick 2': the i-th step of a draft order."""
+    side, kind = steps[i]
+    return f"{side.title()} {kind} {sum(1 for s, k in steps[:i + 1] if s == side and k == kind)}"
+
+
+def board_state(actions, blue_team="", red_team=""):
+    """The draft state (picks by role, bans, team) after a list of actions {side, kind, hero, role}."""
+    st_ = {s: {"picks": {}, "bans": [], "team": t or ""} for s, t in (("blue", blue_team), ("red", red_team))}
+    for a in actions:
+        if a["kind"] == "ban":
+            st_[a["side"]]["bans"].append(a["hero"])
+        else:
+            st_[a["side"]]["picks"][a["role"]] = a["hero"]
+    return st_
+
+
+def best_role(hero, filled, stats=None):
+    """The role a hero most likely takes among the roles `filled` does not cover yet (its usual roles first, then the most played one). None if all are taken."""
+    open_ = [r for r in ROLES if r not in filled]
+    ok = [r for r in open_ if can_play(hero, r)] or open_
+    if stats is not None and len(stats):
+        n = lambda r: int(stats.loc[(hero, r), "Picks"]) if (hero, r) in stats.index else 0
+        ok = sorted(ok, key=lambda r: -n(r))
+    return ok[0] if ok else None
+
+
 def _blank_team(state):
     s = copy.deepcopy(state)
     for k in ("blue", "red"):
