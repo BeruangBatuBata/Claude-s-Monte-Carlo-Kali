@@ -1,5 +1,5 @@
 {
- "generated_at": "2026-12-20 18:33 UTC",
+ "generated_at": "2026-12-21 09:14 UTC",
  "new": {
   "Hirara": {
    "builds": [
@@ -10,7 +10,7 @@
      "tags": []
     }
    ],
-   "picks": 1445
+   "picks": 1446
   },
   "Kalea": {
    "builds": [
@@ -38,7 +38,7 @@
      "tags": []
     }
    ],
-   "picks": 1127
+   "picks": 1128
   },
   "Marcel": {
    "builds": [
@@ -49,7 +49,7 @@
      "tags": []
     }
    ],
-   "picks": 1124
+   "picks": 1125
   },
   "Sora": {
    "builds": [
@@ -60,7 +60,7 @@
      "tags": []
     }
    ],
-   "picks": 1345
+   "picks": 1348
   },
   "Suyou": {
    "builds": [
@@ -71,7 +71,7 @@
      "tags": []
     }
    ],
-   "picks": 4027
+   "picks": 4029
   },
   "Zetian": {
    "builds": [
