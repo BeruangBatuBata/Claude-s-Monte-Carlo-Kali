@@ -1,5 +1,5 @@
 {
- "generated_at": "2026-12-22 09:05 UTC",
+ "generated_at": "2026-12-22 16:56 UTC",
  "new": {
   "Hirara": {
    "builds": [
@@ -38,7 +38,7 @@
      "tags": []
     }
    ],
-   "picks": 1129
+   "picks": 1130
   },
   "Marcel": {
    "builds": [
@@ -60,7 +60,7 @@
      "tags": []
     }
    ],
-   "picks": 1351
+   "picks": 1352
   },
   "Suyou": {
    "builds": [
@@ -71,7 +71,7 @@
      "tags": []
     }
    ],
-   "picks": 4030
+   "picks": 4031
   },
   "Zetian": {
    "builds": [
