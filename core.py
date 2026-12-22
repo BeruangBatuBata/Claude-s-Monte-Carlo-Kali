@@ -15,6 +15,7 @@ def _cache(f):
 SEP = "|"
 LISTS = ["blue_picks", "red_picks", "blue_bans", "red_bans"]
 COLS = ["date", "tournament", "stage", "blue", "red", "winner"] + LISTS  # winner: blue/red
+EXTRA = ["tier", "patch", "league", "length_s", "mapmode", "venue"]  # optional context from the Liquipedia records (absent in uploaded CSVs)
 
 
 def demo_data(n=600, seed=7):
@@ -194,13 +195,28 @@ def from_liquipedia(matches):
                 ch = [ex.get(f"team{i + 1}champion{k}") for k in range(1, 6)]
                 return ch if all(ch) else [p["champion"] for p in go[i].get("players", []) if isinstance(p, dict) and p.get("champion")]
             bans = lambda i: [ex[f"team{i + 1}ban{k}"] for k in range(1, 6) if ex.get(f"team{i + 1}ban{k}")]
+            tier = pd.to_numeric(m.get("liquipediatier"), errors="coerce")
             rows.append(dict(
+                tier=tier, patch=str(g.get("patch") or m.get("patch") or "").strip(), league=str(m.get("series") or "").strip(),
+                length_s=_length_s(g.get("length")), mapmode=str(ex.get("mapmode") or "").strip().lower(), venue=str(m.get("type") or "").strip(),
                 date=date, tournament=m.get("tournament") or m.get("parent") or "Unknown",
                 stage=stype, stage_priority=sprio, blue=opps[b], red=opps[r],
                 winner="blue" if int(w) - 1 == b else "red",
                 blue_picks=SEP.join(picks(b)), red_picks=SEP.join(picks(r)),
                 blue_bans=SEP.join(bans(b)), red_bans=SEP.join(bans(r))))
-    return pd.DataFrame(rows, columns=COLS + ["stage_priority"])
+    df = pd.DataFrame(rows, columns=COLS + ["stage_priority"] + EXTRA)
+    if len(df):  # a few matches have no patch written yet: take it from the neighbouring games of the same tournament
+        df["patch"] = df.groupby("tournament", sort=False)["patch"].transform(lambda s: s.replace("", np.nan).ffill().bfill()).fillna("")
+    return df
+
+
+def _length_s(x):
+    """'14:00' or '1:02:03' -> seconds; NaN when missing."""
+    try:
+        parts = [int(p) for p in str(x).split(":")]
+    except ValueError:
+        return float("nan")
+    return float(sum(p * 60 ** i for i, p in enumerate(reversed(parts)))) if 1 < len(parts) <= 3 else float("nan")
 
 
 @_cache
@@ -311,14 +327,57 @@ def hero_highlights(t, info, min_picks=10, min_win_picks=10, rise=5.0, fall=5.0,
     return out
 
 
-def cached_games(data_dir="data"):
+def by_tier(df, tier_max=None):
+    """Games of tournaments up to tier `tier_max` (1 = top tier). Games without a tier are kept; no filter when tier_max is None or there is no tier column."""
+    if tier_max is None or "tier" not in df.columns:
+        return df
+    return df[df["tier"].isna() | (df["tier"] <= tier_max)].reset_index(drop=True)
+
+
+def cached_games(data_dir="data", tier_max=None):
     """Every game in the cached tournament snapshots (data/*.json) as a games table; empty when there are none."""
     import hero_sync
     ms = hero_sync.load_matches(data_dir)
     if not ms:
         return pd.DataFrame(columns=COLS)
     df = from_liquipedia(ms)
-    return prepare(df) if len(df) else pd.DataFrame(columns=COLS)
+    return by_tier(prepare(df), tier_max) if len(df) else pd.DataFrame(columns=COLS)
+
+
+def data_coverage(matches):
+    """What the raw Liquipedia matches contain, as shares and counts (for the 'what the data contains' panel). Which fields exist decides which
+    variables the model can use: e.g. per-game player names are needed for player features."""
+    n = ng = 0
+    c = dict(patch=0, tier=0, length=0, mapmode=0, picks5=0, lineup5=0, slot_players=0)
+    tiers, patches, leagues, modes = {}, {}, {}, {}
+    for m in matches:
+        n += 1
+        t = str(m.get("liquipediatier") or "")
+        if t:
+            tiers[t] = tiers.get(t, 0) + 1
+        if m.get("series"):
+            leagues[m["series"]] = leagues.get(m["series"], 0) + 1
+        opps = m.get("match2opponents") or []
+        if len(opps) >= 2 and all(len(o.get("match2players") or []) >= 5 for o in opps[:2]):
+            c["lineup5"] += 1
+        for g in m.get("match2games") or []:
+            if str(g.get("winner", "")) not in ("1", "2"):
+                continue
+            ng += 1
+            ex = g.get("extradata") or {}
+            p = str(g.get("patch") or m.get("patch") or "")
+            c["patch"] += bool(p)
+            if p:
+                patches[p] = patches.get(p, 0) + 1
+            c["tier"] += bool(t)
+            c["length"] += bool(g.get("length"))
+            if ex.get("mapmode"):
+                c["mapmode"] += 1
+                modes[ex["mapmode"]] = modes.get(ex["mapmode"], 0) + 1
+            c["picks5"] += all(ex.get(f"team{i}champion{k}") for i in (1, 2) for k in range(1, 6))
+            part = g.get("participants")
+            c["slot_players"] += bool(isinstance(part, dict) and any(isinstance(part.get(f"{i}_{k}"), dict) and part[f"{i}_{k}"].get("player") for i in (1, 2) for k in range(1, 6)))
+    return {"matches": n, "games": ng, **c, "tiers": tiers, "patches": patches, "leagues": leagues, "mapmodes": modes}
 
 
 # ---------- scouting report ----------

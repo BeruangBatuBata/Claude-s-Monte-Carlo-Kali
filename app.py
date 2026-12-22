@@ -619,13 +619,18 @@ def synergy():
 
 
 @st.cache_resource(show_spinner="Training on all cached tournaments… (once per data update; this can take a minute)")
-def _fit_auto(fingerprint, half_life):
-    return dm.fit(core.cached_games("data"), half_life)
+def _fit_auto(fingerprint, half_life, tier_max=None):
+    return dm.fit(core.cached_games("data", tier_max), half_life)
 
 
 @st.cache_resource(show_spinner="Training on your selection…", hash_funcs={pd.DataFrame: core._dfkey})
-def _fit_sel(d, half_life):
-    return dm.fit(d, half_life)
+def _fit_sel(d, half_life, tier_max=None):
+    return dm.fit(core.by_tier(d, tier_max), half_life)
+
+
+@st.cache_data(show_spinner=False)
+def _coverage(fingerprint):
+    return core.data_coverage(hero_sync.load_matches("data"))
 
 
 def _calib_chart(cal):
@@ -646,10 +651,17 @@ def _reliability(res):
     do = [i for i in m.index if "draft only" in i]
     if do:
         head += f" From the draft alone, without knowing the teams: **{m.loc[do[0], 'Accuracy']:.1%}**."
-    if gain <= 0.002:
+    e = res.get("edge")
+    if e:
+        gain = e["logloss"]
+        head += (f" Edge over that baseline: **{e['logloss']:+.4f}** log loss (95% range {e['logloss_lo']:+.4f} to {e['logloss_hi']:+.4f}) "
+                 f"and **{e['acc'] * 100:+.1f}** points of accuracy (95% range {e['acc_lo'] * 100:+.1f} to {e['acc_hi'] * 100:+.1f}).")
+    if gain <= 0.002 or (e and e["logloss_hi"] <= 0):
         st.warning(head + " The model is **no better than that baseline**, so treat the probabilities as a rough guide, not a prediction.")
+    elif e and e["logloss_lo"] <= 0:
+        st.info(head + " A slight edge, but the 95% range includes zero: it can't yet be told apart from luck.")
     elif gain < 0.01:
-        st.info(head + " A slight edge only.")
+        st.info(head + " A small but real edge.")
     else:
         st.success(head)
     with st.expander("How reliable is this model?"):
@@ -662,6 +674,12 @@ def _reliability(res):
         st.caption(f"Trained on {res['n_train'] - res['n_valid']:,} older games, the next {res['n_valid']:,} were used to choose the settings, "
                    f"the newest {res['n_test']:,} only to test; the final model is refit on all {res['n_all']:,}. "
                    + (f"Games count half as much for every {res['half_life']:.0f} days older." if res["half_life"] else "All games count equally."))
+        if len(res.get("slices", [])):
+            st.markdown("**Does the edge hold as time passes?** The newest games, in four slices (a drop in the later slices means the meta moved away from what the model learned).")
+            st.dataframe(res["slices"], hide_index=True, width="stretch", column_config={
+                "From": st.column_config.DateColumn("From", format="DD MMM YYYY"), "Accuracy": st.column_config.NumberColumn(format="%.3f"),
+                "Baseline accuracy": st.column_config.NumberColumn(format="%.3f"), "Log loss": st.column_config.NumberColumn(format="%.3f"),
+                "Baseline log loss": st.column_config.NumberColumn(format="%.3f")})
         if len(res["tried"]) > 1:
             st.markdown("**Settings compared** (on the games used to choose settings; lower log loss is better):")
             st.dataframe(res["tried"], hide_index=True, width="stretch",
@@ -722,8 +740,12 @@ def _model_panel():
     if c3.button("Retrain", help="Forget the trained model and train again"):
         _fit_auto.clear()
         _fit_sel.clear()
+    tsel = st.segmented_control("Tournament tiers", ["All tiers", "Tier 1–2", "Tier 1"], default="All tiers", key="draft_tiers",
+                                help="Which tournaments the model learns from and is tested on. Tier 1 = the biggest events. Fewer tiers means fewer games but games closer to the "
+                                     "pro meta you care about; check the 'Does the edge hold' table after changing it.") or "All tiers"
+    tmax = {"All tiers": None, "Tier 1–2": 2, "Tier 1": 1}[tsel]
     try:
-        res = _fit_auto(fp, hl) if mode == modes[0] and fp else _fit_sel(df, hl)
+        res = _fit_auto(fp, hl, tmax) if mode == modes[0] and fp else _fit_sel(df, hl, tmax)
     except ValueError as e:
         st.warning(str(e))
         return None
@@ -731,8 +753,27 @@ def _model_panel():
     rec = "equal weight" if not res["half_life"] else f"{res['half_life']:.0f}-day half-life"
     st.caption(f"{best} model · trained on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
                f" · recency: {rec}{' (chosen automatically)' if res.get('auto') else ''}"
-               f" · team information: {res['team_mode']} · hero pairs: {'on' if res['pairs'] else 'off'}"
+               f" · team information: {res['team_mode']}" + (f" (rating K={res['elo_k']}, ramp {res['elo_ramp']})" if res["team_mode"] != "label" else "")
+               + f" · hero pairs: {'on' if res['pairs'] else 'off'}"
+               + (f" · hero form: {res['form_half_life']}-day memory" if res.get("form_half_life") else " · hero form: off")
+               + (f" · older patches count x{res['patch_weight']} each" if res.get("patch_weight", 1) != 1 else "")
                + (" · all cached tournaments" if mode == modes[0] and fp else " · your current selection"))
+    if res.get("tier_counts"):
+        st.caption("Games by tournament tier: " + " · ".join(f"tier {int(t)}: {n:,}" for t, n in res["tier_counts"].items() if t == t)
+                   + (f" · newest patch in the data: {max(res['patch_counts'])} ({res['patch_counts'][max(res['patch_counts'])]:,} games)" if res.get("patch_counts") else ""))
+    if mode == modes[0] and fp:
+        with st.expander("What the data contains"):
+            cv = _coverage(fp)
+            g = max(cv["games"], 1)
+            st.dataframe(pd.DataFrame([
+                ("Finished games", cv["games"], "all"), ("Complete 5-hero drafts", cv["picks5"], f"{cv['picks5'] / g:.0%}"), ("Patch recorded", cv["patch"], f"{cv['patch'] / g:.0%}"),
+                ("Tournament tier recorded", cv["tier"], f"{cv['tier'] / g:.0%}"), ("Game length recorded", cv["length"], f"{cv['length'] / g:.0%}"),
+                ("Map mode recorded", cv["mapmode"], f"{cv['mapmode'] / g:.0%}"),
+                ("Player named for each hero", cv["slot_players"], f"{cv['slot_players'] / g:.0%}"),
+                ("Matches with both lineups listed", cv["lineup5"], f"{cv['lineup5'] / max(cv['matches'], 1):.0%} of {cv['matches']:,} matches")],
+                columns=["What", "Count", "Share"]), hide_index=True, width="stretch")
+            st.caption("The model can only use what is recorded. Player-level features need a player named for each hero, which Liquipedia does not record here, "
+                       "so they are not possible from this source. Map modes: " + (", ".join(f"{k} ({v})" for k, v in cv["mapmodes"].items()) or "none recorded") + ".")
     neutral = st.toggle("Side-neutral probabilities", value=True, key="draft_neutral",
                         help="On: the blue-side advantage is removed, so an empty draft is 50/50 and the numbers show how strong one draft is against the other. "
                              "Off: the model's raw probability, which includes the blue-side advantage seen in the data.")
@@ -802,13 +843,17 @@ def _suggestion_panel(f, res, state, used, side, phase, s0, quick):
         with qbox:
             st.caption("One click takes it:")
             for col, (i, r) in zip(st.columns(min(5, len(sg))), sg.head(5).iterrows()):
-                col.button(f"{r.Hero} · {r.Role}" if phase == "PICK" else f"Ban {r.Hero}", key=f"dr_q_{len(_dr_actions())}_{i}",
-                           on_click=_dr_lock, args=(r.Hero, r.Role if phase == "PICK" else None), width="stretch")
+                warn = r.get("Matchup check", "")
+                col.button(("⚠️ " if warn else "") + (f"{r.Hero} · {r.Role}" if phase == "PICK" else f"Ban {r.Hero}"), key=f"dr_q_{len(_dr_actions())}_{i}",
+                           on_click=_dr_lock, args=(r.Hero, r.Role if phase == "PICK" else None), width="stretch", help=warn or None)
     pc = sg.columns[2]
     with table:
         st.dataframe(sg, hide_index=True, width="stretch", column_config={
             pc: pct(pc), "Win % in role": pct("Win % in role"), "Team win %": pct("Team win %"),
             "Team picks": st.column_config.NumberColumn("Team picks", help="Times the team that would play this hero (the opponent, for a ban) picked it in its last 60 games."),
+            "Matchup check": st.column_config.TextColumn("Matchup check", width="medium",
+                                                         help="⚠️ appears only for a clearly bad record (20+ games and even the optimistic end of the 95% range is below 50%) against a hero "
+                                                              "already on the other side; for a ban: a clearly good record against one of your heroes. It never changes the ranking."),
             "Why": st.column_config.TextColumn("Why", width="large", help="From the games in the data: records of this hero against the heroes already picked on the other side, "
                                                                           "and together with the heroes already picked on its own side (wins-losses, at least 8 games)."),
             sg.columns[3]: st.column_config.NumberColumn(sg.columns[3], format="%+.1f",
@@ -816,7 +861,8 @@ def _suggestion_panel(f, res, state, used, side, phase, s0, quick):
             "Picks": st.column_config.NumberColumn("Picks", help="Times this hero was played in this role in the training data.")})
         st.caption("Ordered by the biggest gain" if phase == "PICK" else "Ordered by the biggest loss if the opponent gets the hero")
         st.caption("One step ahead: it does not predict what the opponent takes next · a hero with a low Picks count is a guess, not a pattern · "
-                   "'Why' is evidence from past games (records of 8+ games), not a rule: the win probability comes from the model.")
+                   "'Why' is evidence from past games (records of 8+ games), not a rule: the win probability comes from the model · "
+                   "⚠️ marks a clearly losing matchup (or, for a ban, a clear threat to your heroes) and does not change the order.")
     return sg
 
 
@@ -952,7 +998,7 @@ def replay():
     i = c2.selectbox("Game (newest first)", range(len(games)), key="rp_game",
                      format_func=lambda k: f"{games[k].date:%d %b %Y} · {games[k].blue} 🔵 vs 🔴 {games[k].red} · {won(games[k])} won")
     row = games[i]
-    state, names = dm.with_elo(dm._state(row), res["elo_pre"]), {"blue": row.blue, "red": row.red}  # pre-game team ratings, not today's
+    state, names = dm.with_elo(dm._state(row), res["elo_pre"], res.get("form_pre")), {"blue": row.blue, "red": row.red}  # pre-game team ratings, not today's
     c3, c4, c5 = st.columns(3)
     use_team = c3.toggle("Include team strength", value=True, key="rp_use_team", help="Off: judge the heroes and bans only, as if the teams were unknown.")
     neutral = c4.toggle("Side-neutral probabilities", value=True, key="rp_neutral", help="Removes the blue-side advantage, as on the Drafting Assistant page.")

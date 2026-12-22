@@ -55,3 +55,8 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 - DONE v5: team rating + hero-pair features chosen on validation, 'Why' evidence and team hero pool in suggestions. Next ideas: tune Elo K/ramp on validation, player-level data if a source appears, check on real data which options were chosen
 
 - DONE v6: Drafting Assistant redesigned as a turn-by-turn draft room with tabs. To confirm: the draft order against your league's rulebook; add a custom order if it differs. Ideas: matchup warning column (see chat), sidebar/navigation regrouping (Heroes / Teams / Draft), collapse the sidebar filters
+
+- DONE v7: matchup warning column, rating speed (K, ramp) tuned on validation. Postponed by the user: (2) navigation/sidebar regrouping (Heroes / Teams / Draft, collapse filters), (3) check the draft order against the league rulebook and add a custom preset if it differs
+
+- DONE v8: parser carries tier/patch/league/length/mapmode/venue; hero form, patch weighting, noise-aware choices, edge range + test slices, tier control, data coverage panel.
+- Ideas: map mode features once there are enough M8-style games (a new mechanic), per-patch hero effects, league/region feature for cross-league ratings, tags for the seven new heroes (the model already learns per-hero effects from picks, so tags matter mostly for composition notes), a second data source with player-hero records
