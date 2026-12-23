@@ -1,0 +1,32 @@
+name: Train Drafting Assistant model
+
+on:
+  schedule:
+    - cron: "43 3 * * *"        # once a day, after the hourly data syncs
+  workflow_dispatch:            # manual run button in the Actions tab
+
+permissions:
+  contents: write
+
+concurrency:                    # the data sync pushes to the repo too: take turns
+  group: repo-writes
+  cancel-in-progress: false
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Train and save the model (skipped when nothing changed)
+        run: python train_model.py
+      - name: Commit the model if it changed
+        run: |
+          git config user.name "model-train"
+          git config user.email "model-train@users.noreply.github.com"
+          git add -f models
+          git diff --staged --quiet || (git commit -m "Train drafting model" && git pull --rebase && git push)

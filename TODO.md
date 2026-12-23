@@ -60,3 +60,5 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 
 - DONE v8: parser carries tier/patch/league/length/mapmode/venue; hero form, patch weighting, noise-aware choices, edge range + test slices, tier control, data coverage panel.
 - Ideas: map mode features once there are enough M8-style games (a new mechanic), per-patch hero effects, league/region feature for cross-league ratings, tags for the seven new heroes (the model already learns per-hero effects from picks, so tags matter mostly for composition notes), a second data source with player-hero records
+
+- DONE v9: saved daily model + background refresh (modelstore.py, train_model.py, train.yml). To do by the user: run the 'Train Drafting Assistant model' workflow once after deploying; later: check the repo size of models/ after a few weeks

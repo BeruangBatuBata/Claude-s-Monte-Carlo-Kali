@@ -1,6 +1,6 @@
 import hashlib, json, os, zoneinfo
 import altair as alt, pandas as pd, streamlit as st
-import core, hero_sync, loader
+import core, hero_sync, loader, modelstore
 import draft as dm
 import parsing
 import playoff as pm
@@ -185,7 +185,7 @@ GUIDE = """
 
 **3. Playoff Odds.** Choose a tournament and stages, set the format (single table/groups) and the brackets, then run the simulation. Move the *Simulation time point* back to see mid-season odds, and change series results under *Scenarios* to test what-ifs.
 
-**4. Drafting Assistant.** Pick the two teams, then follow the draft turn by turn (tournament or ranked order): the page knows whose turn it is, suggests the best pick or ban for that side (one click locks it in) and shows two win probabilities (with and without team history). A manual board is still available. The Analysis tab has series score odds, composition notes and what each pick was worth; the Model tab shows how the model was trained and how reliable it is. Each suggestion comes with a short "Why" from past games (how the hero did against the heroes already picked and with its own side's picks) and, once you choose a team, that team's own record with the hero. Team strength comes from a rating built from results, not only the team name. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen.
+**4. Drafting Assistant.** Pick the two teams, then follow the draft turn by turn (tournament or ranked order): the page knows whose turn it is, suggests the best pick or ban for that side (one click locks it in) and shows two win probabilities (with and without team history). A manual board is still available. The Analysis tab has series score odds, composition notes and what each pick was worth; the Model tab shows how the model was trained and how reliable it is. Each suggestion comes with a short "Why" from past games (how the hero did against the heroes already picked and with its own side's picks) and, once you choose a team, that team's own record with the hero. Team strength comes from a rating built from results, not only the team name. The model is trained automatically on all cached tournaments (recent games count more) or on your selection, and is tested on the newest games it has not seen. A copy of the model is saved daily and loaded instantly; when newer data exists, the page keeps using it and retrains in the background, then reloads by itself.
 
 **5. Draft Replay.** Pick a finished game and see what each hero was worth compared with a typical pick in its role, where a different pick would have helped most, and how the win probability builds up as the draft fills.
 
@@ -618,12 +618,38 @@ def synergy():
         st.dataframe(p, hide_index=True, width="stretch", column_config=cfg)
 
 
-@st.cache_resource(show_spinner="Training on all cached tournaments… (once per data update; this can take a minute)")
-def _fit_auto(fingerprint, half_life, tier_max=None):
-    return dm.fit(core.cached_games("data", tier_max), half_life)
+def _saved_model():
+    """The saved model (models/draft_model.pkl.gz) for the manager: (result, data version it was trained for, note), or None when there is none."""
+    res, meta, why = modelstore.load(modelstore.PATH, profiles=dm.HERO_PROFILES)
+    if res is not None:
+        return res, meta["data_signature"], f"Loaded the model saved on {meta['saved_at']}."
+    return None if why == "no saved model yet" else (None, None, f"The saved model was not used: {why}.")
 
 
-@st.cache_resource(show_spinner="Training on your selection…", hash_funcs={pd.DataFrame: core._dfkey})
+if hasattr(st, "fragment"):
+    @st.fragment(run_every=4)
+    def _wait_for_model(group, version):
+        """While a newer model trains in the background: check every few seconds and reload the page when it is ready."""
+        if modelstore.MANAGER.is_done(group, version):
+            st.rerun()
+else:
+    def _wait_for_model(group, version):
+        pass
+
+
+@st.cache_resource(show_spinner="Rebuilding the per-game ratings for the replay…", max_entries=1)
+def _pre_tables(fingerprint, elo_k, elo_ramp, form_half_life):
+    return dm.pre_game_tables(core.cached_games("data"), elo_k, elo_ramp, form_half_life)
+
+
+def _pre_for(res):
+    """Pre-game team ratings and hero form for the replay: kept in a freshly trained model, rebuilt from the games for a saved one."""
+    if res.get("elo_pre") is not None:
+        return res["elo_pre"], res.get("form_pre") or {}
+    return _pre_tables(hero_sync.data_fingerprint("data"), res["elo_k"], res["elo_ramp"], res["form_half_life"])
+
+
+@st.cache_resource(show_spinner="Training on your selection…", hash_funcs={pd.DataFrame: core._dfkey}, max_entries=2)
 def _fit_sel(d, half_life, tier_max=None):
     return dm.fit(core.by_tier(d, tier_max), half_life)
 
@@ -724,8 +750,20 @@ def _dr_next_game():
     _dr_swap_teams()
 
 
+def _get_model(hl, tmax, auto, force=False):
+    """The trained model for the chosen settings. Returns (result, state, note, group, version); state is "fresh" or "stale" (an older model while a
+    newer one trains in the background). Raises ValueError when there is too little data to train."""
+    if not auto:
+        return _fit_sel(df, hl, tmax), "fresh", "", None, None
+    group, version = ("auto", hl, tmax), modelstore.data_signature("data")
+    default = hl == "auto" and tmax is None and not force  # only the default setting has a saved model
+    with st.spinner("Training on all cached tournaments… (once per data update; this can take a minute)"):
+        res, state = modelstore.MANAGER.get(group, version, lambda: dm.fit(core.cached_games("data", tmax), hl), _saved_model if default else None)
+    return res, state, modelstore.MANAGER.note(group), group, version
+
+
 def _model_panel():
-    """Model tab: what the model is trained on, how reliable it is. Returns (training result, side-neutral flag) or None."""
+    """Model tab: what the model is trained on, how reliable it is. Returns (training result, side-neutral flag, notice) or None."""
     fp = hero_sync.data_fingerprint("data")
     c1, c2, c3 = st.columns([3, 2, 1], vertical_alignment="bottom")
     modes = (["All cached tournaments"] if fp else []) + ["My current selection"]
@@ -737,21 +775,32 @@ def _model_panel():
                           help="Auto tries several settings on older games and keeps the best one. A game this many days older counts half as much: "
                                "shorter follows the current meta more closely, but learns from fewer games.")
     hl = "auto" if hl == "Auto" else (hl or None)
-    if c3.button("Retrain", help="Forget the trained model and train again"):
-        _fit_auto.clear()
+    force = c3.button("Retrain", help="Forget the trained and the saved model and train again now")
+    if force:
+        modelstore.MANAGER.clear()
         _fit_sel.clear()
     tsel = st.segmented_control("Tournament tiers", ["All tiers", "Tier 1–2", "Tier 1"], default="All tiers", key="draft_tiers",
                                 help="Which tournaments the model learns from and is tested on. Tier 1 = the biggest events. Fewer tiers means fewer games but games closer to the "
                                      "pro meta you care about; check the 'Does the edge hold' table after changing it.") or "All tiers"
     tmax = {"All tiers": None, "Tier 1–2": 2, "Tier 1": 1}[tsel]
     try:
-        res = _fit_auto(fp, hl, tmax) if mode == modes[0] and fp else _fit_sel(df, hl, tmax)
+        res, state, note, group, version = _get_model(hl, tmax, bool(mode == modes[0] and fp), force)
     except ValueError as e:
         st.warning(str(e))
         return None
+    stale_msg = ""
+    if state == "stale":
+        err = modelstore.MANAGER.error(group, version)
+        stale_msg = (f"Showing the model trained on {res.get('trained_at', 'an earlier day')} ({res['n_all']:,} games, up to {res['date_max']:%d %b %Y}). "
+                     + (f"Retraining with the newer data failed ({err}); this model stays in use." if err
+                        else "Newer data is being learned in the background; this page reloads by itself when it is ready."))
+        if not err:
+            _wait_for_model(group, version)
     f, best = res["f"], res["name"]
+    if note:
+        st.caption(note)
     rec = "equal weight" if not res["half_life"] else f"{res['half_life']:.0f}-day half-life"
-    st.caption(f"{best} model · trained on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
+    st.caption(f"{best} model · trained {res.get('trained_at', '')} on {res['n_all']:,} games ({res['date_min']:%b %Y} – {res['date_max']:%d %b %Y})"
                f" · recency: {rec}{' (chosen automatically)' if res.get('auto') else ''}"
                f" · team information: {res['team_mode']}" + (f" (rating K={res['elo_k']}, ramp {res['elo_ramp']})" if res["team_mode"] != "label" else "")
                + f" · hero pairs: {'on' if res['pairs'] else 'off'}"
@@ -790,7 +839,7 @@ def _model_panel():
                    + (f"{n_new} use an auto-generated draft (role only, no tags)" if n_new else "")
                    + (", " if n_new and n_var else "") + (f"{n_var} are spelling variants of a curated hero (profile copied)" if n_var else "")
                    + ("." if n_new or n_var else "Add them to hero_data.py."))
-    return res, neutral
+    return res, neutral, stale_msg
 
 
 def _manual_board(f):
@@ -900,10 +949,12 @@ def draft():
         with t_draft:
             st.warning("The model is not ready: see the Model tab.")
         return
-    res, neutral = out
+    res, neutral, stale_msg = out
     f, model = res["f"], res["model"]
     s0 = res["side_logit"] if neutral else 0.0
     with t_draft:
+        if stale_msg:
+            st.info(stale_msg)
         top = st.columns([3, 3, 1, 4], vertical_alignment="bottom")
         top[0].selectbox("🔵 Blue team", f.teams, index=None, placeholder="Optional", key="blue_team")
         top[1].selectbox("🔴 Red team", f.teams, index=None, placeholder="Optional", key="red_team")
@@ -963,12 +1014,12 @@ def draft():
 
 
 def _trained():
-    """The draft model for the replay page: same data source and recency setting as the Drafting Assistant page (shared cache)."""
-    fp = hero_sync.data_fingerprint("data")
+    """The draft model for the replay and scouting pages: same data source, recency and tier setting as the Drafting Assistant page (shared in memory)."""
     hl = st.session_state.get("draft_hl", "Auto")
     hl = "auto" if hl == "Auto" else (hl or None)
-    mode = st.session_state.get("draft_train_on")
-    return _fit_auto(fp, hl) if fp and mode in (None, "All cached tournaments") else _fit_sel(df, hl)
+    tmax = {"All tiers": None, "Tier 1–2": 2, "Tier 1": 1}.get(st.session_state.get("draft_tiers"), None)
+    res, *_ = _get_model(hl, tmax, bool(hero_sync.data_fingerprint("data")) and st.session_state.get("draft_train_on") in (None, "All cached tournaments"))
+    return res
 
 
 def _naive(ts):
@@ -998,7 +1049,7 @@ def replay():
     i = c2.selectbox("Game (newest first)", range(len(games)), key="rp_game",
                      format_func=lambda k: f"{games[k].date:%d %b %Y} · {games[k].blue} 🔵 vs 🔴 {games[k].red} · {won(games[k])} won")
     row = games[i]
-    state, names = dm.with_elo(dm._state(row), res["elo_pre"], res.get("form_pre")), {"blue": row.blue, "red": row.red}  # pre-game team ratings, not today's
+    state, names = dm.with_elo(dm._state(row), *_pre_for(res)), {"blue": row.blue, "red": row.red}  # pre-game team ratings, not today's
     c3, c4, c5 = st.columns(3)
     use_team = c3.toggle("Include team strength", value=True, key="rp_use_team", help="Off: judge the heroes and bans only, as if the teams were unknown.")
     neutral = c4.toggle("Side-neutral probabilities", value=True, key="rp_neutral", help="Removes the blue-side advantage, as on the Drafting Assistant page.")

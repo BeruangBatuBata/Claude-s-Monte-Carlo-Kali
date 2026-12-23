@@ -1,5 +1,6 @@
 """Model & logika Drafting Assistant (tanpa UI)."""
 import copy, itertools, math
+from datetime import datetime, timezone
 from collections import defaultdict
 import numpy as np, pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -570,12 +571,26 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150, min_
     return {"model_oos": Shifted(m_best, s_win) if use_shift else m_best, "side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift),
             "side_logit": side_logit(f, model), "blue_rate": float(y.mean()), "blue_rate_test": float(y[cut_t:].mean()), "hero_stats": hs.drop(columns="Wins"),
             "f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "auto": half_life == "auto", "C": Cs.get(best),
-            "tried": pd.DataFrame(tried, columns=["Setting", "Valid log loss"]), "team_mode": f.mode, "pairs": f.pairs_on, "elo_k": kr_b[0], "elo_ramp": kr_b[1], "patch_weight": rho_b, "form_half_life": form_hl, "form_pre": form_pre, "edge": edge,
+            "tried": pd.DataFrame(tried, columns=["Setting", "Valid log loss"]), "team_mode": f.mode, "pairs": f.pairs_on, "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "elo_k": kr_b[0], "elo_ramp": kr_b[1], "patch_weight": rho_b, "form_half_life": form_hl, "form_pre": form_pre, "edge": edge,
             "slices": pd.DataFrame(sl), "tier_counts": d["tier"].value_counts().sort_index().to_dict() if "tier" in d.columns else {},
             "patch_counts": d["patch"].value_counts().to_dict() if "patch" in d.columns else {},
             "ratings": ratings, "games_played": played, "syn": syn, "ctr": ctr, "team_pool": pool, "elo_pre": elo_pre,
             "n_all": n, "n_train": cut_t, "n_valid": cut_t - cut_v, "n_test": n - cut_t, "date_min": d.date.min(), "date_max": d.date.max(),
             "test_from": d.date.iloc[cut_t], "half_life": hls[best], "baseline_p": base_p, "acc": {r["Model"]: r["Accuracy"] for r in rows}}
+
+
+def pre_game_tables(df, elo_k, elo_ramp, form_half_life):
+    """The pre-game team ratings and hero form of every game, rebuilt from the games with the settings a model chose (a saved model does not carry them).
+    Both only look at earlier games, so adding newer games never changes the values of older ones. Returns (elo_pre, form_pre) like fit()."""
+    d = df[(df.blue_picks.str.len() == 5) & (df.red_picks.str.len() == 5)].sort_values("date", kind="stable").reset_index(drop=True)
+    keys = list(zip(d.blue, d.red, map(tuple, d.blue_picks), map(tuple, d.red_picks)))
+    eb, er, _, _ = elo_history(d, elo_k, elo_ramp)
+    elo = {k: (float(x), float(z)) for k, x, z in zip(keys, eb, er)}
+    form = {}
+    if form_half_life:
+        fb, fr, _ = hero_form(d, form_half_life)
+        form = {k: (float(x), float(z)) for k, x, z in zip(keys, fb, fr)}
+    return elo, form
 
 
 def with_elo(state, elo_pre, form_pre=None):
