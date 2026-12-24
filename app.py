@@ -56,130 +56,150 @@ def bars(df, x, y, color="#6C8CFF", horizontal=True, h=320):
     return alt.Chart(df).mark_bar(color=color, cornerRadiusEnd=4).encode(**enc, tooltip=[x, y]).properties(height=h)
 
 
-# ---------- Sidebar: sumber data + filter global ----------
-with st.sidebar:
-    st.title("🎮 MLBB Analytics")
+# ---------- Data state (every page) and the sidebar filters ----------
+PERSIST = ("data_src", "since", "tier", "picked", "tz_choice")  # settings whose widgets live on the Data page
+
+
+def _persist(key):
+    """A widget's value is dropped while its page is not shown. Keep a copy, and put it back before the widget is built again."""
+    ss, keep = st.session_state, "_keep_" + key
+    if key in ss:
+        ss[keep] = ss[key]
+    elif keep in ss:
+        ss[key] = ss[keep]
+
+
+def _default_picks(reg):
+    """What to load on a fresh visit: the tournaments running now (at most three), else the most recent one."""
+    live = sorted(((v.get("start") or "", n) for n, v in reg.items() if v.get("live") and not v.get("upcoming")), reverse=True)
+    if live:
+        return [n for _, n in live[:3]]
+    past = sorted((v.get("start") or "", n) for n, v in reg.items() if not v.get("upcoming"))
+    return [past[-1][1]] if past else []
+
+
+def _load_picked(reg, keys, since, tier, quick, progress=True):
+    """Read (or download) the snapshots of the chosen tournaments into the session. quick = first fetch the newest matches of all tournaments."""
+    if quick:
+        try:
+            loader.refresh_recent(reg, int(since), int(tier))
+        except Exception as e:
+            st.warning(f"Quick update failed, using the existing snapshots: {e}")
+    bar = st.progress(0.0, text="Starting…") if progress else None
+    st.session_state["raw"] = loader.load_many(
+        keys, reg, (lambda i, n, name: bar.progress(i / n, text=f"{name} ({i + 1}/{n})" if name else "Done")) if bar else (lambda i, n, name: None), force=False)
+    if bar:
+        bar.empty()
+    st.query_params["t"] = keys
+
+
+def _data_state():
+    """Which data is in use. Returns (sources available, chosen source, tournament registry, registry error, other error, raw games)."""
+    ss = st.session_state
+    for k in PERSIST:
+        _persist(k)
     try:
         has_key = "LIQUIPEDIA_API_KEY" in st.secrets
     except Exception:
         has_key = False
     modes = (["Liquipedia"] if (ALL_TOURNAMENTS or has_key) else []) + ["Upload file", "Demo data"]
-    src = st.segmented_control("Data source", modes, default=modes[0]) or modes[0]
-    raw = _demo()
+    bs = loader._read_json(loader.BULK_FILE) or {}  # defaults follow the sync parameters (data/_bulk.json)
+    ss.setdefault("data_src", modes[0])
+    if ss["data_src"] not in modes:
+        ss["data_src"] = modes[0]
+    ss.setdefault("since", int(bs.get("since", 2024)))
+    ss.setdefault("tier", int(bs.get("tier", 3)))
+    ss.setdefault("tz_choice", "Browser (auto)")
+    src, reg, reg_err, err, raw = ss["data_src"], {}, None, None, _demo()
     try:
         if src == "Liquipedia":
-            with st.expander("Tournament list"):
-                _bs = loader._read_json(loader.BULK_FILE) or {}  # bawaan mengikuti parameter sinkronisasi (data/_bulk.json)
-                since = st.number_input("Since year", 2018, 2035, int(_bs.get("since", 2024)), key="since")
-                tier = st.slider("Max tier", 1, 5, int(_bs.get("tier", 3)), key="tier")
-                if _bs and (int(since), int(tier)) != (_bs.get("since"), _bs.get("tier")):
-                    st.caption(f"⚠️ Sync uses since {_bs.get('since')} and tier ≤ {_bs.get('tier')}. The list here may differ from the stored data.")
-                b1, b2 = st.columns(2)
-                if b1.button("Refresh list", width="stretch"):
-                    loader.clear_registry_cache()
-                diag = b2.button("Test API", width="stretch", help="Show a sample response from the tournament endpoint")
-                mpath = st.text_input("Path for match test", value="MSC/2026", help="Sample matches for one page")
-                mdiag = st.button("Test API (match)", width="stretch")
-                sdiag = st.button("Test API (standings)", width="stretch", help="Does the API expose standings and advancement status? (3 requests)")
-                bdiag = st.button("Test API (bulk)", width="stretch", help="Test fetching many tournaments at once (3 requests)")
-            REG, reg_err = loader.get_registry(ALL_TOURNAMENTS, int(since), int(tier))
-            if reg_err:
-                st.warning(f"Automatic list failed, using the manual list only: {reg_err}")
-            if diag:
-                st.json(loader.diagnose(int(since), int(tier)))
-            if mdiag:
-                st.json(loader.diagnose_matches(mpath))
-            if sdiag:
-                st.json(loader.diagnose_standings(mpath))
-            if bdiag:
-                st.json(loader.diagnose_bulk(int(since), int(tier)))
-            with st.expander("Detected paths"):
-                st.caption("Liquipedia page address of each event and its stage pages. Copy a path for the match API test.")
-                st.dataframe(pd.DataFrame([{"Event": k, "Liga": v.get("league"), "Path": v["path"],
-                                            "Other pages": ", ".join((v.get("paths") or [])[1:]),
-                                            "Live": bool(v.get("live"))} for k, v in REG.items()]),
-                             hide_index=True, width="stretch")
-            if "init" not in st.session_state:  # pulihkan pilihan dari URL (?t=Nama&t=Nama2) dan muat otomatis
-                st.session_state["init"] = True
-                qs = [k for k in st.query_params.get_all("t") if k in REG]
-                if qs:
-                    st.session_state["picked"] = qs
-                    st.session_state["auto_load"] = True
-            keys = loader.tournament_picker(REG)
-            go = st.button("Load / refresh data", type="primary", disabled=not keys)
-            if go or st.session_state.pop("auto_load", False):
-                if go:  # pembaruan cepat: pertandingan terbaru semua turnamen dalam 1-2 permintaan
-                    try:
-                        loader.refresh_recent(REG, int(since), int(tier))
-                    except Exception as e:
-                        st.warning(f"Quick update failed, using the existing snapshots: {e}")
-                bar = st.progress(0.0, text="Starting…")
-                st.session_state["raw"] = loader.load_many(
-                    keys, REG, lambda i, n, name: bar.progress(i / n, text=f"{name} ({i + 1}/{n})" if name else "Done"),
-                    force=False)
-                bar.empty()
-                st.query_params["t"] = keys
-            if "raw" in st.session_state:
-                raw = st.session_state["raw"]
-                ts, last = st.session_state.get("loaded_at"), raw.date.max()
+            reg, reg_err = loader.get_registry(ALL_TOURNAMENTS, int(ss["since"]), int(ss["tier"]))
+            if "init" not in ss:  # a fresh visit: restore the choice from the URL (?t=Name&t=Name2), else open the tournament running now
+                ss["init"] = True
+                first = [k for k in st.query_params.get_all("t") if k in reg]
+                ss["auto_pick_note"] = not first and "raw" not in ss
+                first = first or ([] if "raw" in ss else _default_picks(reg))
+                if first:
+                    ss["picked"], ss["auto_load"] = first, True
+            if ss.pop("auto_load", False):
+                keys = [k for k in ss.get("picked", []) if k in reg]
+                if keys:
+                    with st.spinner("Loading " + ", ".join(keys[:2]) + ("…" if len(keys) > 2 else "")):
+                        _load_picked(reg, keys, ss["since"], ss["tier"], quick=False, progress=False)
+            raw = ss.get("raw", raw)
+        elif src == "Upload file":
+            raw = ss.get("raw_upload", raw)
+    except Exception as e:
+        err = str(e)
+    return modes, src, reg, reg_err, err, raw
+
+
+def _sidebar(src, reg, raw, err):
+    """The sidebar: what data is loaded (with refresh), then the filters used on every page. Returns (games, time zone, its label, slot for the Data page link)."""
+    ss = st.session_state
+    with st.sidebar:
+        st.title("🎮 MLBB Analytics")
+        top = st.container()
+        if err:
+            st.error(f"Failed to load data: {err}")
+        tours = sorted(raw.tournament.unique())
+        stages = (list(raw.groupby("stage").stage_priority.min().sort_values().index) if "stage_priority" in raw else sorted(raw.stage.unique()))
+        st.divider()
+        sel_t = st.multiselect("Tournaments", tours, default=tours)
+        sel_s = st.pills("Stage", stages, selection_mode="multi", default=stages)
+        tzc = ss.get("tz_choice", "Browser (auto)")
+        tz = _browser_tz() if tzc == "Browser (auto)" else tzc
+        tzl = parsing.tz_label(tz)
+        raw_l = core.localize(raw, tz)
+        rng = st.selectbox("Time range", ["All data", "Last 4 weeks", "Last 8 weeks", "Last 12 weeks", "Custom"],
+                           help=f"Relative to the latest match in the selected data. Dates and weeks use {tzl}.")
+        sub = raw_l[raw_l.tournament.isin(sel_t) & raw_l.stage.isin(sel_s or [])]
+        if len(sub) and rng.startswith("Last"):
+            sub = sub[sub.date > sub.date.max() - pd.Timedelta(weeks=int(rng.split()[1]))]
+        elif len(sub) and rng == "Custom":
+            lo, hi = sub.date.min().date(), sub.date.max().date()
+            pick_d = st.date_input(f"Dates ({tz})", (lo, hi), min_value=lo, max_value=hi)
+            if len(pick_d) == 2:
+                sub = sub[(sub.date.dt.date >= pick_d[0]) & (sub.date.dt.date <= pick_d[1])]
+        d = sub.reset_index(drop=True)
+        d.attrs["key"] = f"{src}|{ss.get('loaded_at')}|{len(raw)}|{tz}"  # cheap cache key for the games table
+        st.metric("Selected games", f"{len(d):,}")
+        if len(d) and pd.notna(d.date.min()):
+            st.caption(f"{d.date.min():%d %b %Y} – {d.date.max():%d %b %Y} ({tzl})")
+        with top:  # status and refresh, filled last because it needs the numbers above
+            link = st.container()
+            if src == "Liquipedia" and "raw" in ss:
+                ts, last = ss.get("loaded_at"), raw.date.max()
+                st.markdown(f"**{len(tours)} tournament{'s' if len(tours) != 1 else ''} · {len(raw):,} games**")
                 if ts is not None:
                     mins = int((pd.Timestamp.now("UTC") - ts).total_seconds() // 60)
-                    st.caption(f"Data fetched {mins} min ago"
-                               + ("" if pd.isna(last) else f" · latest match {last:%d %b %Y}"))
-                    if mins > 60 and any(REG.get(k, {}).get("live") for k in st.session_state.get("picked", [])):
-                        st.caption("⚠️ Some tournaments are live; click Load to update.")
-                with st.expander("Data details"):
-                    st.dataframe(st.session_state.get("load_info"), hide_index=True, width="stretch")
+                    st.caption(f"Fetched {mins} min ago" + ("" if pd.isna(last) else f" · latest match {last:%d %b %Y}"))
+                    if mins > 60 and any(reg.get(k, {}).get("live") for k in ss.get("picked", [])):
+                        st.caption("⚠️ A tournament is live: refresh to update.")
+            elif src == "Liquipedia":
+                st.caption("No tournament loaded yet: showing demo data.")
+            elif src == "Upload file":
+                st.caption("Using your uploaded file." if "raw_upload" in ss else "No file uploaded yet: showing demo data.")
             else:
-                st.caption("Select tournaments, then click Load. Using demo data for now.")
-        elif src == "Upload file":
-            up = st.file_uploader("CSV or Liquipedia JSON", type=["csv", "json"],
-                                  help="CSV: kolom " + ", ".join(core.COLS) + ", hero dipisah '|'.")
-            if up:
-                if up.name.endswith(".json"):
-                    data = json.load(up)
-                    st.session_state["matches"] = data
-                    raw = core.prepare(core.from_liquipedia(data))
-                else:
-                    raw = core.prepare(pd.read_csv(up))
-        else:
-            st.caption("Using demo data.")
-    except Exception as e:
-        st.error(f"Failed to load data: {e}")
-    tours = sorted(raw.tournament.unique())
-    stages = (list(raw.groupby("stage").stage_priority.min().sort_values().index)
-              if "stage_priority" in raw else sorted(raw.stage.unique()))
-    sel_t = st.multiselect("Tournament", tours, default=tours)
-    sel_s = st.pills("Stage", stages, selection_mode="multi", default=stages)
-    _zones = ["Browser (auto)"] + sorted(zoneinfo.available_timezones())
-    _tzc = st.selectbox("Time zone", _zones, key="tz_choice",
-                        help="All dates, days, weeks and match times are shown in this time zone. 'Browser (auto)' uses your browser's.")
-    TZ = _browser_tz() if _tzc == "Browser (auto)" else _tzc
-    TZL = parsing.tz_label(TZ)
-    raw_l = core.localize(raw, TZ)
-    rng = st.selectbox("Time range", ["All data", "Last 4 weeks", "Last 8 weeks", "Last 12 weeks", "Custom"],
-                       help=f"Relative to the latest match in the selected data. Dates and weeks use {TZL}.")
-    sub = raw_l[raw_l.tournament.isin(sel_t) & raw_l.stage.isin(sel_s or [])]
-    if len(sub) and rng.startswith("Last"):
-        sub = sub[sub.date > sub.date.max() - pd.Timedelta(weeks=int(rng.split()[1]))]
-    elif len(sub) and rng == "Custom":
-        lo, hi = sub.date.min().date(), sub.date.max().date()
-        pick_d = st.date_input(f"Dates ({TZ})", (lo, hi), min_value=lo, max_value=hi)
-        if len(pick_d) == 2:
-            sub = sub[(sub.date.dt.date >= pick_d[0]) & (sub.date.dt.date <= pick_d[1])]
-    df = sub.reset_index(drop=True)
-    df.attrs["key"] = f"{src}|{st.session_state.get('loaded_at')}|{len(raw)}|{TZ}"  # cheap cache key for the games table
-    st.metric("Selected games", f"{len(df):,}")
-    if len(df) and pd.notna(df.date.min()):
-        st.caption(f"{df.date.min():%d %b %Y} – {df.date.max():%d %b %Y} ({TZL})")
-if df.empty:
-    st.warning("No data for these filters. Change the tournament/stage in the sidebar.")
-    st.stop()
+                st.caption("Demo data (not real matches).")
+            keys = [k for k in ss.get("picked", []) if k in reg]
+            if src == "Liquipedia" and keys:
+                if st.button("↻ Refresh data", help="Fetch the newest matches of the chosen tournaments", width="stretch"):
+                    _load_picked(reg, keys, ss["since"], ss["tier"], quick=True)
+                    st.rerun()
+            if ss.get("auto_pick_note") and "raw" in ss:
+                st.caption("Opened the latest tournament for you. Choose others on the Data page.")
+    return d, tz, tzl, link
+
+
+modes_avail, src, REG, reg_err, load_err, raw = _data_state()
+df, TZ, TZL, _data_link = _sidebar(src, REG, raw, load_err)
+# (with no games the analysis pages are not offered: only the Data page, so the data can still be fixed)
 
 
 # ---------- Halaman ----------
 GUIDE = """
-**1. Load data.** In the sidebar choose the *Liquipedia* source, pick tournaments with the League/Split/Region filters, then click *Load / refresh data*. Or upload a JSON/CSV file. The tournament, stage and time-range filters apply to every page.
+**1. Data.** The app opens the tournament running now (or the latest one) by itself. To load other tournaments, or to upload a JSON/CSV file, open the *Data* page (sidebar link *Manage data*): pick tournaments with the League/Split/Region filters, then click *Load / refresh data*. The small *Refresh data* button in the sidebar updates what is already loaded. The tournament, stage and time-range filters in the sidebar apply to every page.
 
 **2. Analysis pages.** *Hero Statistics* (pick, ban, presence, win rate with small-sample warnings, team filter, CSV download) · *Hero Detail* (per team and vs opposing heroes) · *Head-to-Head* (team vs team and hero vs hero) · *Synergy & Counter* (best/worst duos, counters, trending up/down).
 
@@ -191,7 +211,7 @@ GUIDE = """
 
 **6. Scouting Report.** Choose a team to see its favourite heroes per role, signature picks, what opponents ban against it and which of its picks a ban would hurt most. Add an opponent to see the head-to-head record and the heroes both teams like.
 
-Dates and times use the time zone chosen in the sidebar (your browser's by default).
+Dates and times use the time zone chosen on the Data page (your browser's by default).
 """
 
 
@@ -1206,7 +1226,7 @@ def playoff():
     st.title("Playoff Odds")
     matches = st.session_state.get("matches")
     if not matches:
-        st.info("This page needs series-level data. Choose the **Liquipedia** source or upload **Liquipedia JSON** in the sidebar.")
+        st.info("This page needs series-level data. Choose the **Liquipedia** source or upload **Liquipedia JSON** on the Data page.")
         return
     c1, c2 = st.columns(2)
     tour = c1.selectbox("Tournament", sorted({m.get("tournament", "Unknown") for m in matches}))
@@ -1447,6 +1467,87 @@ def playoff():
             st.warning(f"Failed to save: {e}")
 
 
+def data_page():
+    """Where the data comes from: source, tournaments to load, list settings, time zone, developer tools. The filters used on every page stay in the sidebar."""
+    ss = st.session_state
+    st.title("Data")
+    st.caption("Where the matches come from and how times are shown. The filters you use on every page (tournaments, stage, time range) are in the sidebar.")
+    st.segmented_control("Data source", modes_avail, key="data_src")
+    if src == "Liquipedia":
+        st.subheader("Tournaments")
+        if reg_err:
+            st.warning(f"Automatic list failed, using the manual list only: {reg_err}")
+        keys = loader.tournament_picker(REG)
+        if st.button("Load / refresh data", type="primary", disabled=not keys, help="Fetches the newest matches of all tournaments first, then loads the chosen ones."):
+            _load_picked(REG, keys, ss["since"], ss["tier"], quick=True)
+            st.rerun()
+        if "raw" in ss:
+            ts, last = ss.get("loaded_at"), ss["raw"].date.max()
+            if ts is not None:
+                mins = int((pd.Timestamp.now("UTC") - ts).total_seconds() // 60)
+                st.caption(f"Data fetched {mins} min ago" + ("" if pd.isna(last) else f" · latest match {last:%d %b %Y}"))
+                if mins > 60 and any(REG.get(k, {}).get("live") for k in ss.get("picked", [])):
+                    st.caption("⚠️ Some tournaments are live; click Load to update.")
+            with st.expander("Data details"):
+                st.dataframe(ss.get("load_info"), hide_index=True, width="stretch")
+        else:
+            st.caption("Choose tournaments, then click Load. Demo data is shown until then.")
+        with st.expander("Tournament list settings"):
+            st.number_input("Since year", 2018, 2035, key="since", step=1)
+            st.slider("Max tier", 1, 5, key="tier")
+            bs = loader._read_json(loader.BULK_FILE) or {}
+            if bs and (int(ss["since"]), int(ss["tier"])) != (bs.get("since"), bs.get("tier")):
+                st.caption(f"⚠️ The data sync uses since {bs.get('since')} and tier ≤ {bs.get('tier')}. The list here may differ from the stored data.")
+            if st.button("Refresh list"):
+                loader.clear_registry_cache()
+                st.rerun()
+    elif src == "Upload file":
+        up = st.file_uploader("CSV or Liquipedia JSON", type=["csv", "json"], help="CSV: columns " + ", ".join(core.COLS) + ", heroes separated by '|'.")
+        if up and ss.get("_upload_id") != (up.name, up.size):
+            read_ok = False
+            try:
+                if up.name.endswith(".json"):
+                    data = json.load(up)
+                    ss["matches"] = data
+                    ss["raw_upload"] = core.prepare(core.from_liquipedia(data))
+                else:
+                    ss["raw_upload"] = core.prepare(pd.read_csv(up))
+                ss["_upload_id"] = (up.name, up.size)
+                read_ok = True
+            except Exception as e:
+                st.error(f"Could not read the file: {e}")
+            if read_ok:
+                st.rerun()
+        st.caption("Using your uploaded file." if "raw_upload" in ss else "No file uploaded yet: demo data is shown.")
+    else:
+        st.caption("Using demo data (not real matches).")
+    st.subheader("Time zone")
+    st.selectbox("Time zone", ["Browser (auto)"] + sorted(zoneinfo.available_timezones()), key="tz_choice", label_visibility="collapsed",
+                 help="All dates, days, weeks and match times are shown in this time zone. 'Browser (auto)' uses your browser's.")
+    st.caption(f"Currently showing times in {TZL}.")
+    if src == "Liquipedia":
+        with st.expander("Developer tools"):
+            st.caption("Checks of the Liquipedia API and the detected page addresses; you normally do not need these.")
+            c1, c2 = st.columns(2)
+            diag = c1.button("Test API", width="stretch", help="Show a sample response from the tournament endpoint")
+            mpath = st.text_input("Path for match test", value="MSC/2026", help="Sample matches for one page")
+            mdiag = c2.button("Test API (match)", width="stretch")
+            sdiag = c1.button("Test API (standings)", width="stretch", help="Does the API expose standings and advancement status? (3 requests)")
+            bdiag = c2.button("Test API (bulk)", width="stretch", help="Test fetching many tournaments at once (3 requests)")
+            if diag:
+                st.json(loader.diagnose(int(ss["since"]), int(ss["tier"])))
+            if mdiag:
+                st.json(loader.diagnose_matches(mpath))
+            if sdiag:
+                st.json(loader.diagnose_standings(mpath))
+            if bdiag:
+                st.json(loader.diagnose_bulk(int(ss["since"]), int(ss["tier"])))
+            st.markdown("**Detected paths**")
+            st.caption("Liquipedia page address of each event and its stage pages. Copy a path for the match API test.")
+            st.dataframe(pd.DataFrame([{"Event": k, "League": v.get("league"), "Path": v["path"], "Other pages": ", ".join((v.get("paths") or [])[1:]),
+                                        "Live": bool(v.get("live"))} for k, v in REG.items()]), hide_index=True, width="stretch")
+
+
 P = {"overview": st.Page(overview, title="Overview", icon="📈", default=True),
      "hero": st.Page(hero_table, title="Hero Statistics", icon="📊"),
      "detail": st.Page(hero_detail, title="Hero Detail", icon="🔎"),
@@ -1455,12 +1556,18 @@ P = {"overview": st.Page(overview, title="Overview", icon="📈", default=True),
      "playoff": st.Page(playoff, title="Playoff Odds", icon="🏆"),
      "draft": st.Page(draft, title="Drafting Assistant", icon="🎯"),
      "replay": st.Page(replay, title="Draft Replay", icon="⏪"),
-     "scout": st.Page(scout_page, title="Scouting Report", icon="🕵️")}
+     "scout": st.Page(scout_page, title="Scouting Report", icon="🕵️"),
+     "data": st.Page(data_page, title="Data", icon="🗂️")}
 PAGES.update(P)
 pg = st.navigation({"Summary": [P["overview"]],
                     "Analysis": [P[k] for k in ("hero", "detail", "h2h", "synergy", "scout", "playoff")],
-                    "AI": [P["draft"], P["replay"]]})
-_dq = core.data_quality(df, set(dm.CURATED_PROFILES) or None)
+                    "AI": [P["draft"], P["replay"]],
+                    "Settings": [P["data"]]}) if len(df) else st.navigation([P["data"]])
+with _data_link:
+    st.page_link(P["data"], label="Manage data", icon="🗂️")
+if df.empty:
+    st.warning("No games match the filters in the sidebar. Change the tournaments, stage or time range there, or load data on the Data page.")
+_dq = core.data_quality(df, set(dm.CURATED_PROFILES) or None) if len(df) else {"incomplete": 0, "missing": []}
 if _dq["incomplete"] or _dq["missing"]:
     _bits = []
     if _dq["incomplete"]:

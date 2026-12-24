@@ -620,8 +620,8 @@ def tournament_picker(registry):
              if (not lg or g(v, "league") in lg) and (not spl or g(v, "split") in spl)
              and (not reg or g(v, "region") in reg) and not (hide_up and v.get("upcoming"))]
     c1, c2 = st.columns(2)
-    c1.button(f"＋ Add {len(names)} results", on_click=_add, args=(names,), disabled=not names, width="stretch")
+    c1.button(f"＋ Add all {len(names)} matching", on_click=_add, args=(names,), disabled=not names, width="stretch")
     c2.button("Clear", on_click=_clear, width="stretch")
     tag = lambda n: (f" · {len(registry[n]['paths'])} pages" if len(registry[n].get("paths") or []) > 1 else "") + \
         (" ⏳ not started" if registry[n].get("upcoming") else " 🔴 live" if registry[n].get("live") else "")
-    return st.multiselect("Selected tournaments", list(registry), key="picked", format_func=lambda n: n + tag(n))
+    return st.multiselect("Tournaments to load", list(registry), key="picked", format_func=lambda n: n + tag(n))
