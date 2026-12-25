@@ -1,7 +1,7 @@
 {
  "format": 1,
- "saved_at": "2026-12-24 10:54 UTC",
- "data_signature": "3fa1fcf40653e155",
+ "saved_at": "2026-12-25 11:03 UTC",
+ "data_signature": "05036c797c5a7ecb",
  "code": "e6b46fd461693a27",
  "profiles": "b358b732edd2a272",
  "libs": {
@@ -11,7 +11,7 @@
   "sklearn": "1.10",
   "xgboost": "3.5"
  },
- "n_games": 20614,
- "date_max": "2026-12-23 11:00:00",
- "trained_at": "2026-12-24 10:54 UTC"
+ "n_games": 20623,
+ "date_max": "2026-12-24 09:30:00",
+ "trained_at": "2026-12-25 11:03 UTC"
 }
