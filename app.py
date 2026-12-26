@@ -1601,7 +1601,7 @@ def prep_page():
     odds, res = None, None
     try:
         res = _trained()
-        odds = dm.prep_odds(res["f"], res["model"], a, b, res["side_logit"])
+        odds = dm.prep_odds(res["f"], res["model"], a, b, res["side_logit"], blue_rate=res["blue_rate"])
     except Exception as e:  # no model (too little data): the briefing works without odds
         st.caption(f"Model odds are not available: {e}")
     window = {"Last 20": "last 20 games of each team", "Last 50": "last 50 games of each team", "All": "all games of each team"}[win]
@@ -1620,6 +1620,8 @@ def prep_page():
             col.metric(f"{a} wins a BO{n}", f"{odds['series'][n] * 100:.0f}%", border=True)
         st.caption(f"From team strength alone (ratings: {a} {odds['rating_a']:.0f}, {b} {odds['rating_b']:.0f}; 1500 = average), side-neutral. "
                    f"Raw model including the blue-side advantage: {a} {odds['p_a_blue'] * 100:.0f}% on blue, {odds['p_a_red'] * 100:.0f}% on red."
+                   + (f" The model puts equal teams at {odds['side_level'] * 100:.0f}% on blue, while blue won {odds['blue_rate'] * 100:.0f}% of all games in its data; "
+                      "treat the side split as a rough guide." if abs(odds["p_a_blue"] - odds["p_a_red"]) > .12 and "blue_rate" in odds else "")
                    + (f" {', '.join(odds['unknown'])} is not in the training data and counts as an average team." if odds["unknown"] else ""))
     blocks, cur = [], None
     for item in sections[2:]:  # (the title and the prepared-on line are in the header and the download)

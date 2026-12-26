@@ -620,19 +620,26 @@ def prep_sections(prep, odds=None, window="all games", when=None):
     """The briefing as a list of ('h1'|'h2'|'h3'|'p'|'ul'|'table', content) items, so one text can be shown as Markdown or HTML."""
     sa, sb = prep["a"], prep["b"]
     a, b = sa["team"], sb["team"]
-    S = [("h1", f"Match prep: {a} vs {b}"), ("p", f"Prepared {when or pd.Timestamp.now():%d %b %Y} · games used: {window} · from the games selected in the app.")]
+    S = [("h1", f"Match prep: {a} vs {b}"),
+         ("p", f"Prepared {when or pd.Timestamp.now():%d %b %Y} · games used: {a} {sa['games']}, {b} {sb['games']} (at most the {window}) · from the games selected in the app.")]
+    few = [f"{s['team']} ({s['games']})" for s in (sa, sb) if s["games"] < 20]
+    if few:
+        S.append(("p", "⚠️ Few games for " + " and ".join(few) + ": the habits and odds below are rough. Select more tournaments to give the briefing more to work with."))
     if odds:
         S.append(("h2", "Model odds before the draft"))
         S.append(("p", f"Team strength only (heroes unknown): **{a}** {odds['p_a'] * 100:.0f}% to win a game, **{b}** {100 - odds['p_a'] * 100:.0f}%. "
                        f"Team ratings (1500 = average): {a} {odds['rating_a']:.0f}, {b} {odds['rating_b']:.0f}."
-                       + (f" Raw model (including the blue-side advantage): {a} {odds['p_a_blue'] * 100:.0f}% on blue, {odds['p_a_red'] * 100:.0f}% on red." if "p_a_blue" in odds else "")))
+                       + (f" Raw model (including the blue-side advantage): {a} {odds['p_a_blue'] * 100:.0f}% on blue, {odds['p_a_red'] * 100:.0f}% on red." if "p_a_blue" in odds else "")
+                       + (f" The model puts equal teams at {odds['side_level'] * 100:.0f}% on blue, while blue won {odds['blue_rate'] * 100:.0f}% of all games in its data; "
+                          "that can be real (the team on blue is often the weaker one) or an over-estimate, so treat the side split as a rough guide."
+                          if abs(odds.get("p_a_blue", .5) - odds.get("p_a_red", .5)) > .12 and "blue_rate" in odds else "")))
         S.append(("table", pd.DataFrame({"Format": [f"BO{n}" for n in odds["series"]], f"{a} wins": [f"{v * 100:.0f}%" for v in odds["series"].values()],
                                          f"{b} wins": [f"{(1 - v) * 100:.0f}%" for v in odds["series"].values()]})))
         if odds.get("unknown"):
             S.append(("p", f"Note: {', '.join(odds['unknown'])} is not in the model's training data and counts as an average team."))
     hh = prep["h2h"]
     S.append(("h2", "Head-to-head"))
-    S.append(("p", f"{a} {hh['a_wins']} - {hh['b_wins']} {b} in {hh['games']} games." if hh["games"] else "No games between the two teams in the selected data."))
+    S.append(("p", f"{a} {hh['a_wins']} - {hh['b_wins']} {b} in {hh['games']} game{'s' if hh['games'] != 1 else ''}." if hh["games"] else "No games between the two teams in the selected data."))
     if len(prep["meetings"]):
         S.append(("table", _fmt(prep["meetings"].head(8))))
     for s in (sa, sb):
@@ -643,18 +650,23 @@ def prep_sections(prep, odds=None, window="all games", when=None):
                        f"red {'-' if pd.isna(s['red_win_rate']) else format(s['red_win_rate'], '.0f') + '%'} ({s['red_games']} games); last 10: {s['form']}."))
         if prep["notes"][t]:
             S.append(("ul", prep["notes"][t]))
-        sg = s["signature"].head(5)
+        sg = s["signature"][s["signature"]["Lift ×"] >= 1.4].head(5)
+        S.append(("h3", "Signature picks (played clearly more than teams in general)"))
         if len(sg):
-            S.append(("h3", "Signature picks (played far more than the league average)"))
-            S.append(("table", _fmt(sg[["Hero", "Picks", "Pick %", "League pick %", "Win %", "Sample"]], **{"Pick %": "{:.0f}%", "League pick %": "{:.0f}%", "Win %": "{:.0f}%"})))
+            S.append(("table", _fmt(sg[["Hero", "Picks", "Pick %", "League pick %", "Lift ×", "Win %", "Sample"]].rename(columns={"League pick %": "All teams %"}),
+                                    **{"Pick %": "{:.0f}%", "All teams %": "{:.0f}%", "Lift ×": "{:.1f}×", "Win %": "{:.0f}%"})))
+        else:
+            S.append(("p", "No hero is played clearly more than the average team plays it."))
         top = s["roles"].sort_values(["Role", "Picks"], ascending=[True, False]).groupby("Role", observed=True).head(1)
         S.append(("h3", "Most played hero per role"))
         S.append(("table", _fmt(top[["Role", "Hero", "Picks", "Share %", "Win %", "Sample"]], **{"Share %": "{:.0f}%", "Win %": "{:.0f}%"})))
-        bt = s["ban_targets"].head(5)
+        bt = s["ban_targets"].dropna(subset=["Impact (pts)"]).head(5)
+        S.append(("h3", f"Ban targets against {t}"))
         if len(bt):
-            S.append(("h3", f"Ban targets against {t}"))
-            S.append(("table", _fmt(bt[["Hero", "Picks", "Win % with", "Win % without", "Impact (pts)", "Banned against them %"]],
+            S.append(("table", _fmt(bt[["Hero", "Picks", "Win % with", "Win % without", "Impact (pts)", "Banned against them %", "Sample"]],
                                     **{"Win % with": "{:.0f}%", "Win % without": "{:.0f}%", "Impact (pts)": "{:.1f}", "Banned against them %": "{:.0f}%"})))
+        else:
+            S.append(("p", "Not enough games to name ban targets."))
         S.append(("ul", [f"{t} bans most: " + (", ".join(f"{r.Hero} ({r['Bans %']:.0f}%)" for _, r in s["bans_by"].head(5).iterrows()) or "-"),
                          f"Opponents ban against {t} most: " + (", ".join(f"{r.Hero} ({r['Bans %']:.0f}%)" for _, r in s["bans_against"].head(5).iterrows()) or "-")]))
     S.append(("h2", "Heroes both teams play often (the likely battleground)"))

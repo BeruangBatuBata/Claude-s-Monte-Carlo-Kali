@@ -768,13 +768,14 @@ def series_win(p, n):
     return float(sum(v for sc, v in series_probs(p, n).items() if int(sc.split("-")[0]) > int(sc.split("-")[1])))
 
 
-def prep_odds(f, model, a, b, s0=0.0, formats=(1, 3, 5)):
+def prep_odds(f, model, a, b, s0=0.0, formats=(1, 3, 5), blue_rate=None):
     """Odds for team a against team b from team strength alone (no heroes known yet). p_a is side-neutral when s0 removes the blue-side level;
     p_a_blue / p_a_red are the raw model numbers for a on each colour. A team the model never saw counts as an average team (listed in 'unknown')."""
     mk = lambda x, y: {"blue": {"picks": {}, "bans": [], "team": x}, "red": {"picks": {}, "bans": [], "team": y}}
     raw_ab, raw_ba = p_blue(f, model, mk(a, b)), p_blue(f, model, mk(b, a))
     p_a = float(neutralize(raw_ab, s0))
-    return {"p_a": p_a, "p_a_blue": float(raw_ab), "p_a_red": float(1 - raw_ba), "series": {n: series_win(p_a, n) for n in formats},
+    ctx = {"side_level": float(_sig(s0)), "blue_rate": float(blue_rate)} if blue_rate is not None and s0 else {}
+    return {**ctx, "p_a": p_a, "p_a_blue": float(raw_ab), "p_a_red": float(1 - raw_ba), "series": {n: series_win(p_a, n) for n in formats},
             "rating_a": float(f.ratings.get(a, 1500.0)), "rating_b": float(f.ratings.get(b, 1500.0)),
             "unknown": [t for t in (a, b) if t not in f.teams and t not in f.ratings]}
 
