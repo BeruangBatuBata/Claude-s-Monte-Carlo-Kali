@@ -67,6 +67,21 @@ def elo_history(d, k=24.0, ramp=10):
     return eb, er, {t: eff(t) for t in R}, N
 
 
+def rating_history(d, k=24.0, ramp=10):
+    """Every team's rating AFTER each of its games (same Elo-style rule as elo_history), one row per team and game, for the team page's chart.
+    d = games sorted by date. Returns a DataFrame: date, team, rating (1500 = average), games (played so far)."""
+    R, N, rows = {}, {}, []
+    eff = lambda t: 1500.0 + (R.get(t, 1500.0) - 1500.0) * min(1.0, N.get(t, 0) / ramp)
+    for dt, b, r, w in zip(d.date, d.blue, d.red, d.winner):
+        rb, rr = R.get(b, 1500.0), R.get(r, 1500.0)
+        delta = k * ((1.0 if w == "blue" else 0.0) - 1 / (1 + 10 ** ((rr - rb) / 400)))
+        R[b], R[r] = rb + delta, rr - delta
+        N[b], N[r] = N.get(b, 0) + 1, N.get(r, 0) + 1
+        rows.append((dt, b, eff(b), N[b]))
+        rows.append((dt, r, eff(r), N[r]))
+    return pd.DataFrame(rows, columns=["date", "team", "rating", "games"])
+
+
 FORM_DAYS = (21, 45, 90)   # decay half-lives (days) tried for the hero form
 PATCH_RHO = (0.7, 0.4)     # weight of games from one patch older, relative to the newer one (1 = patches do not matter), tried on the validation games
 
@@ -746,6 +761,22 @@ def best_role(hero, filled, stats=None):
         n = lambda r: int(stats.loc[(hero, r), "Picks"]) if (hero, r) in stats.index else 0
         ok = sorted(ok, key=lambda r: -n(r))
     return ok[0] if ok else None
+
+
+def series_win(p, n):
+    """Probability that the side with per-game win probability p wins a best-of-n series."""
+    return float(sum(v for sc, v in series_probs(p, n).items() if int(sc.split("-")[0]) > int(sc.split("-")[1])))
+
+
+def prep_odds(f, model, a, b, s0=0.0, formats=(1, 3, 5)):
+    """Odds for team a against team b from team strength alone (no heroes known yet). p_a is side-neutral when s0 removes the blue-side level;
+    p_a_blue / p_a_red are the raw model numbers for a on each colour. A team the model never saw counts as an average team (listed in 'unknown')."""
+    mk = lambda x, y: {"blue": {"picks": {}, "bans": [], "team": x}, "red": {"picks": {}, "bans": [], "team": y}}
+    raw_ab, raw_ba = p_blue(f, model, mk(a, b)), p_blue(f, model, mk(b, a))
+    p_a = float(neutralize(raw_ab, s0))
+    return {"p_a": p_a, "p_a_blue": float(raw_ab), "p_a_red": float(1 - raw_ba), "series": {n: series_win(p_a, n) for n in formats},
+            "rating_a": float(f.ratings.get(a, 1500.0)), "rating_b": float(f.ratings.get(b, 1500.0)),
+            "unknown": [t for t in (a, b) if t not in f.teams and t not in f.ratings]}
 
 
 def _blank_team(state):

@@ -15,7 +15,7 @@ def _cache(f):
 SEP = "|"
 LISTS = ["blue_picks", "red_picks", "blue_bans", "red_bans"]
 COLS = ["date", "tournament", "stage", "blue", "red", "winner"] + LISTS  # winner: blue/red
-EXTRA = ["tier", "patch", "league", "length_s", "mapmode", "venue"]  # optional context from the Liquipedia records (absent in uploaded CSVs)
+EXTRA = ["tier", "patch", "league", "length_s", "mapmode", "venue", "blue_lineup", "red_lineup"]  # optional context from the Liquipedia records (absent in uploaded CSVs)
 
 
 def demo_data(n=600, seed=7):
@@ -186,6 +186,8 @@ def from_liquipedia(matches):
         stype, sprio = parsing.get_stage_info(m.get("pagename"), m.get("section"))
         ts = m.get("timestamp")
         date = parsing.to_local(pd.to_datetime(ts, unit="s", utc=True, errors="coerce") if ts else m.get("date"), "UTC")  # stored in UTC; the app converts to the user's time zone
+        lu = [SEP.join(n for n in ((p.get("displayname") or p.get("name") or "").strip() for p in (o.get("match2players") or []) if isinstance(p, dict)) if n)
+              for o in m.get("match2opponents", [])]  # the lineup listed for the match (names only, no roles); often missing
         for g in m.get("match2games", []):
             w, go, ex = str(g.get("winner", "")), g.get("opponents") or [], g.get("extradata") or {}
             if w not in ("1", "2") or len(go) < 2:
@@ -199,6 +201,7 @@ def from_liquipedia(matches):
             rows.append(dict(
                 tier=tier, patch=str(g.get("patch") or m.get("patch") or "").strip(), league=str(m.get("series") or "").strip(),
                 length_s=_length_s(g.get("length")), mapmode=str(ex.get("mapmode") or "").strip().lower(), venue=str(m.get("type") or "").strip(),
+                blue_lineup=lu[b] if b < len(lu) else "", red_lineup=lu[r] if r < len(lu) else "",
                 date=date, tournament=m.get("tournament") or m.get("parent") or "Unknown",
                 stage=stype, stage_priority=sprio, blue=opps[b], red=opps[r],
                 winner="blue" if int(w) - 1 == b else "red",
@@ -493,3 +496,207 @@ def scout_notes(s, min_games=15):
         out.append(f"Side matters for them: {s['blue_win_rate']:.0f}% on blue ({s['blue_games']} games) vs {s['red_win_rate']:.0f}% on red ({s['red_games']} games); stronger on {better}.")
     return out
 
+
+# ---------- patches: overview, hero stats per patch, comparison, tier list ----------
+def _two_prop_p(w1, n1, w2, n2):
+    """Two-sided p-value that two win rates differ (normal approximation, pooled); 1.0 when it cannot be judged."""
+    if min(n1, n2) < 1:
+        return 1.0
+    p = (w1 + w2) / (n1 + n2)
+    se = math.sqrt(max(p * (1 - p), 1e-9) * (1 / n1 + 1 / n2))
+    return math.erfc(abs(w1 / n1 - w2 / n2) / se / math.sqrt(2)) if se else 1.0
+
+
+def patch_table(df):
+    """One row per patch, oldest first: dates, games, tournaments, blue win rate and average game length (when recorded)."""
+    if "patch" not in df.columns or not (df.patch != "").any():
+        return pd.DataFrame(columns=["Patch", "From", "To", "Games", "Tournaments", "Blue win %", "Avg game (min)"])
+    d = df[df.patch != ""]
+    g = d.groupby("patch").agg(From=("date", "min"), To=("date", "max"), Games=("date", "size"), Tournaments=("tournament", "nunique"),
+                               blue=("winner", lambda s: (s == "blue").mean() * 100))
+    g["Avg game (min)"] = d.groupby("patch").length_s.mean() / 60 if "length_s" in d.columns else np.nan
+    return g.rename(columns={"blue": "Blue win %"}).sort_values("From").reset_index().rename(columns={"patch": "Patch"})
+
+
+def tier_list(stats, min_picks=8):
+    """Adds a 'Tier' column (S/A/B/C/D) from two ranks that count equally: presence (how often the hero is picked or banned) and win rate (shrunk
+    toward 50% so a small sample cannot rank high). Only heroes with at least `min_picks` picks are rated ('-' otherwise). S = top 10%, A = next 20%,
+    B = next 30%, C = next 25%, D = the lowest 15% (of the rated heroes, by the rank of the combined score). A tier is a summary of these two numbers, not a measure of how strong a hero is in every game."""
+    s = stats.copy()
+    s["Tier"] = "-"
+    ok = s.Picks >= min_picks
+    if ok.sum() >= 2:
+        shr = (s.Wins + 10) / (s.Picks + 20)
+        sc = (s["Presence %"][ok].rank(pct=True) + shr[ok].rank(pct=True)) / 2
+        q = sc.rank(pct=True)  # averaging two ranks pulls scores to the middle, so the tiers are cut by the rank of the combined score
+        s.loc[ok, "Tier"] = np.select([q >= .9, q >= .7, q >= .4, q >= .15], ["S", "A", "B", "C"], "D")
+    elif ok.sum() == 1:
+        s.loc[ok, "Tier"] = "B"
+    return s
+
+
+def patch_compare(df, patch, prev=None, min_picks=8):
+    """Hero stats for `patch` (with tiers) next to the previous patch: presence and win-rate changes, whether the win-rate change is clear (p < 0.05), and
+    whether the hero is new or gone. prev=None means no comparison."""
+    cur = hero_stats(df[df.patch == patch])
+    cur = tier_list(cur, min_picks).set_index("Hero")
+    cur["Games in patch"] = int((df.patch == patch).sum())
+    if prev is None:
+        return cur.reset_index()
+    old = hero_stats(df[df.patch == prev]).set_index("Hero")
+    cur["Prev presence %"], cur["Prev win %"], cur["Prev picks"] = old["Presence %"], old["Win %"], old["Picks"]
+    cur["Presence Δ"] = cur["Presence %"] - cur["Prev presence %"].fillna(0)
+    cur["Win Δ"] = cur["Win %"] - cur["Prev win %"]
+    pw = old["Wins"].reindex(cur.index).fillna(0)
+    pn = cur["Prev picks"].fillna(0)
+    cur["Clear change?"] = [("yes" if _two_prop_p(w, n, a, b) < .05 else "no") if min(n, b) >= 5 else "too few" for w, n, a, b in zip(cur.Wins, cur.Picks, pw, pn)]
+    cur["New"] = cur["Prev picks"].isna() & (cur["Presence %"] > 0)
+    gone = old[~old.index.isin(cur.index) & (old["Presence %"] > 0)]
+    return pd.concat([cur.reset_index(), gone.reset_index().assign(Gone=True)], ignore_index=True)
+
+
+# ---------- team pages ----------
+def team_history(df, team):
+    """One row per game of a team (oldest first): date, tournament, stage, side, opponent, result."""
+    parts = []
+    for s, o in (("blue", "red"), ("red", "blue")):
+        m = df[df[s] == team]
+        parts.append(pd.DataFrame({"Date": m.date, "Tournament": m.tournament, "Stage": m.stage, "Side": s, "Opponent": m[o], "Result": np.where(m.winner == s, "W", "L")}))
+    return pd.concat(parts).sort_values("Date", kind="stable").reset_index(drop=True)
+
+
+def team_by_tournament(h):
+    """Games, wins and win rate of a team_history() table per tournament."""
+    g = h.groupby("Tournament").agg(Games=("Result", "size"), Wins=("Result", lambda s: (s == "W").sum()), From=("Date", "min"), To=("Date", "max")).reset_index()
+    g["Win %"] = g.Wins / g.Games * 100
+    return g.sort_values("To", ascending=False).reset_index(drop=True)
+
+
+def team_lineups(df, team, recent=60):
+    """Lineups Liquipedia lists for a team's games (names only, no roles; many matches have none). Returns None when the data has no lineup columns."""
+    if "blue_lineup" not in df.columns:
+        return None
+    parts = []
+    for s in ("blue", "red"):
+        m = df[df[s] == team]
+        parts.append(pd.DataFrame({"date": m.date, "lineup": m[f"{s}_lineup"].fillna("")}))
+    g = pd.concat(parts).sort_values("date", kind="stable")
+    total, g = len(g), g[g.lineup != ""]
+    out = {"games": total, "listed": len(g), "coverage": len(g) / total * 100 if total else 0.0, "latest": [], "latest_date": None,
+           "players": pd.DataFrame(columns=["Player", "Games", "Last seen"]), "lineups": pd.DataFrame(columns=["Lineup", "Games", "From", "To"])}
+    if g.empty:
+        return out
+    names = g.lineup.str.split(SEP)
+    out["latest"], out["latest_date"] = list(names.iloc[-1]), g.date.iloc[-1]
+    r = g.assign(p=names).tail(recent).explode("p")
+    out["players"] = r.groupby("p").agg(Games=("date", "size"), **{"Last seen": ("date", "max")}).reset_index().rename(columns={"p": "Player"}).sort_values(["Games", "Last seen"], ascending=False).reset_index(drop=True)
+    k = names.map(lambda l: " · ".join(sorted(l)))
+    out["lineups"] = g.assign(k=k).groupby("k").agg(Games=("date", "size"), From=("date", "min"), To=("date", "max")).reset_index().rename(columns={"k": "Lineup"}).sort_values("To", ascending=False).reset_index(drop=True)
+    return out
+
+
+# ---------- match prep: one briefing, rendered as Markdown or HTML ----------
+def match_prep(df, a, b, last=None):
+    """Everything about a coming match between teams a and b from the games in df. None when either team has no games."""
+    sa, sb = scout(df, a, last, league=df), scout(df, b, last, league=df)
+    if sa is None or sb is None:
+        return None
+    m = df[((df.blue == a) & (df.red == b)) | ((df.blue == b) & (df.red == a))].sort_values("date", ascending=False)
+    meet = pd.DataFrame({"Date": m.date, "Tournament": m.tournament, "Stage": m.stage, "Blue": m.blue, "Red": m.red,
+                         "Winner": np.where(m.winner == "blue", m.blue, m.red)}).reset_index(drop=True)
+    return {"a": sa, "b": sb, "h2h": h2h(df, a, b), "meetings": meet, "contested": contested(sa, sb), "notes": {a: scout_notes(sa), b: scout_notes(sb)}}
+
+
+def _fmt(df, **f):
+    """A copy of df with every column turned into text; f maps a column to a format string (e.g. '{:.0f}%')."""
+    out = df.copy()
+    for c in out.columns:
+        fm = f.get(c)
+        out[c] = [("-" if (isinstance(v, float) and v != v) else (fm.format(v) if fm and v == v else (f"{v:%d %b %Y}" if isinstance(v, pd.Timestamp) else str(v)))) for v in out[c]]
+    return out
+
+
+def prep_sections(prep, odds=None, window="all games", when=None):
+    """The briefing as a list of ('h1'|'h2'|'h3'|'p'|'ul'|'table', content) items, so one text can be shown as Markdown or HTML."""
+    sa, sb = prep["a"], prep["b"]
+    a, b = sa["team"], sb["team"]
+    S = [("h1", f"Match prep: {a} vs {b}"), ("p", f"Prepared {when or pd.Timestamp.now():%d %b %Y} · games used: {window} · from the games selected in the app.")]
+    if odds:
+        S.append(("h2", "Model odds before the draft"))
+        S.append(("p", f"Team strength only (heroes unknown): **{a}** {odds['p_a'] * 100:.0f}% to win a game, **{b}** {100 - odds['p_a'] * 100:.0f}%. "
+                       f"Team ratings (1500 = average): {a} {odds['rating_a']:.0f}, {b} {odds['rating_b']:.0f}."
+                       + (f" Raw model (including the blue-side advantage): {a} {odds['p_a_blue'] * 100:.0f}% on blue, {odds['p_a_red'] * 100:.0f}% on red." if "p_a_blue" in odds else "")))
+        S.append(("table", pd.DataFrame({"Format": [f"BO{n}" for n in odds["series"]], f"{a} wins": [f"{v * 100:.0f}%" for v in odds["series"].values()],
+                                         f"{b} wins": [f"{(1 - v) * 100:.0f}%" for v in odds["series"].values()]})))
+        if odds.get("unknown"):
+            S.append(("p", f"Note: {', '.join(odds['unknown'])} is not in the model's training data and counts as an average team."))
+    hh = prep["h2h"]
+    S.append(("h2", "Head-to-head"))
+    S.append(("p", f"{a} {hh['a_wins']} - {hh['b_wins']} {b} in {hh['games']} games." if hh["games"] else "No games between the two teams in the selected data."))
+    if len(prep["meetings"]):
+        S.append(("table", _fmt(prep["meetings"].head(8))))
+    for s in (sa, sb):
+        t = s["team"]
+        S.append(("h2", t))
+        S.append(("p", f"{s['games']} games ({s['date_min']:%d %b %Y} - {s['date_max']:%d %b %Y}): win rate {s['win_rate']:.0f}% ({s['wins']}-{s['games'] - s['wins']}); "
+                       f"blue {'-' if pd.isna(s['blue_win_rate']) else format(s['blue_win_rate'], '.0f') + '%'} ({s['blue_games']} games), "
+                       f"red {'-' if pd.isna(s['red_win_rate']) else format(s['red_win_rate'], '.0f') + '%'} ({s['red_games']} games); last 10: {s['form']}."))
+        if prep["notes"][t]:
+            S.append(("ul", prep["notes"][t]))
+        sg = s["signature"].head(5)
+        if len(sg):
+            S.append(("h3", "Signature picks (played far more than the league average)"))
+            S.append(("table", _fmt(sg[["Hero", "Picks", "Pick %", "League pick %", "Win %", "Sample"]], **{"Pick %": "{:.0f}%", "League pick %": "{:.0f}%", "Win %": "{:.0f}%"})))
+        top = s["roles"].sort_values(["Role", "Picks"], ascending=[True, False]).groupby("Role", observed=True).head(1)
+        S.append(("h3", "Most played hero per role"))
+        S.append(("table", _fmt(top[["Role", "Hero", "Picks", "Share %", "Win %", "Sample"]], **{"Share %": "{:.0f}%", "Win %": "{:.0f}%"})))
+        bt = s["ban_targets"].head(5)
+        if len(bt):
+            S.append(("h3", f"Ban targets against {t}"))
+            S.append(("table", _fmt(bt[["Hero", "Picks", "Win % with", "Win % without", "Impact (pts)", "Banned against them %"]],
+                                    **{"Win % with": "{:.0f}%", "Win % without": "{:.0f}%", "Impact (pts)": "{:.1f}", "Banned against them %": "{:.0f}%"})))
+        S.append(("ul", [f"{t} bans most: " + (", ".join(f"{r.Hero} ({r['Bans %']:.0f}%)" for _, r in s["bans_by"].head(5).iterrows()) or "-"),
+                         f"Opponents ban against {t} most: " + (", ".join(f"{r.Hero} ({r['Bans %']:.0f}%)" for _, r in s["bans_against"].head(5).iterrows()) or "-")]))
+    S.append(("h2", "Heroes both teams play often (the likely battleground)"))
+    ct = prep["contested"]
+    S.append(("table", _fmt(ct.head(8), **{c_: "{:.0f}%" for c_ in ct.columns if c_.startswith(("Pick %", "Win %"))})) if len(ct) else ("p", "No hero is played by both teams in 10% or more of their games."))
+    S.append(("h2", "How to read this"))
+    S.append(("ul", ["Samples are small: a result with few games is a hint, not a pattern (the Sample column shows how many games stand behind each number).",
+                     "Win rates with a hero show association, not cause: a hero can look strong because the team plays it in easy matchups.",
+                     "The data has no pick or ban order, so first-pick and first-ban habits are not available.",
+                     "Model odds use team strength only; once the draft is known, the Drafting Assistant gives a better read."]))
+    return S
+
+
+def render_md(sections):
+    out = []
+    for kind, x in sections:
+        if kind in ("h1", "h2", "h3"):
+            out.append("#" * int(kind[1]) + " " + x)
+        elif kind == "p":
+            out.append(x)
+        elif kind == "ul":
+            out.append("\n".join(f"- {i}" for i in x))
+        elif kind == "table" and len(x.columns):
+            esc = lambda v: str(v).replace("|", "/")
+            out.append("| " + " | ".join(map(esc, x.columns)) + " |\n|" + "---|" * len(x.columns) + "\n" + "\n".join("| " + " | ".join(esc(v) for v in r) + " |" for r in x.itertuples(index=False)))
+    return "\n\n".join(out) + "\n"
+
+
+def render_html(sections, title="Match prep"):
+    import html, re as _re
+    inline = lambda t: _re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(str(t)))
+    body = []
+    for kind, x in sections:
+        if kind in ("h1", "h2", "h3"):
+            body.append(f"<{kind}>{inline(x)}</{kind}>")
+        elif kind == "p":
+            body.append(f"<p>{inline(x)}</p>")
+        elif kind == "ul":
+            body.append("<ul>" + "".join(f"<li>{inline(i)}</li>" for i in x) + "</ul>")
+        elif kind == "table" and len(x.columns):
+            body.append("<table><tr>" + "".join(f"<th>{html.escape(str(c))}</th>" for c in x.columns) + "</tr>"
+                        + "".join("<tr>" + "".join(f"<td>{html.escape(str(v))}</td>" for v in r) + "</tr>" for r in x.itertuples(index=False)) + "</table>")
+    css = ("body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em;color:#222}h1{border-bottom:2px solid #444}h2{margin-top:1.6em;border-bottom:1px solid #ccc}"
+           "table{border-collapse:collapse;margin:.6em 0;font-size:.9em}th,td{border:1px solid #bbb;padding:.25em .6em;text-align:left}th{background:#eee}@media print{h2{break-after:avoid}table{break-inside:avoid}}")
+    return f"<!doctype html><html><head><meta charset='utf-8'><title>{html.escape(title)}</title><style>{css}</style></head><body>{''.join(body)}</body></html>"

@@ -123,6 +123,11 @@ class Manager:
         with self._lock:
             self._done.clear(), self._latest.clear(), self._errors.clear(), self._notes.clear()  # running jobs finish and are stored again
 
+    def latest(self, group):
+        """The newest model held in memory for a settings group, or None (does not train anything)."""
+        v = self._latest.get(group)
+        return v[1] if v else None
+
     def note(self, group):
         """What the saved-model loader said for this group (used, or why it was ignored)."""
         return self._notes.get(group, "")

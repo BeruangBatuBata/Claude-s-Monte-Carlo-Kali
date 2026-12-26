@@ -65,3 +65,6 @@ Principles: one focus tournament chosen at the top (default: latest live); each 
 
 - DONE v10: Data page, slim sidebar (status + refresh + filters), default tournament on a fresh visit, settings kept across pages.
 - Still open from the navigation idea: regroup the analysis pages into Heroes / Teams / Draft; keep the Drafting Assistant board (teams, format, tabs) when moving between pages (same persist trick as PERSIST)
+
+- DONE v11: Match Prep (with Markdown/HTML briefing), Team Page, Patch & Tier List, navigation regrouped.
+- Ideas: pick the two teams of the next scheduled match automatically on Match Prep; per-role tier lists; patch notes link; PDF export (needs a PDF library); league column so ratings are only compared within a league

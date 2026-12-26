@@ -1,4 +1,4 @@
-import hashlib, json, os, zoneinfo
+import hashlib, json, os, re, zoneinfo
 import altair as alt, pandas as pd, streamlit as st
 import core, hero_sync, loader, modelstore
 import draft as dm
@@ -210,6 +210,12 @@ GUIDE = """
 **5. Draft Replay.** Pick a finished game and see what each hero was worth compared with a typical pick in its role, where a different pick would have helped most, and how the win probability builds up as the draft fills.
 
 **6. Scouting Report.** Choose a team to see its favourite heroes per role, signature picks, what opponents ban against it and which of its picks a ban would hurt most. Add an opponent to see the head-to-head record and the heroes both teams like.
+
+**7. Match Prep.** Choose two teams and get one page for a coming match: the model's odds from team strength alone (a game and a BO3/BO5), head-to-head, how each team drafts, what to ban against each, and the heroes both play often. Download it as a Markdown file or a web page you can print to PDF. 
+
+**8. Team Page.** One team: win rate, blue and red record, last ten games, rating over time, results by tournament, favourite heroes, and the lineup Liquipedia lists (many matches list none). Buttons open its scouting report, match prep, replay or draft. 
+
+**9. Patch & Tier List.** Pick a patch to see a tier list (S to D from how often a hero is picked or banned and its win rate), and compare it with the previous patch: who became more or less present, which win-rate changes look real rather than chance, and which heroes are new or gone. The tiers need a minimum number of picks, so rare heroes are left unrated.
 
 Dates and times use the time zone chosen on the Data page (your browser's by default).
 """
@@ -1163,6 +1169,8 @@ def scout_page():
         st.info("This team has no games in the selected data.")
         return
     st.caption(f"{s['games']} games ({s['date_min']:%d %b %Y} – {s['date_max']:%d %b %Y}) from your sidebar filters. The data has no pick order, so first-pick and first-ban habits are not available.")
+    if st.button("Team page", key="sc_go_tp", help="Rating over time, results and lineup of this team"):
+        _go("team", tp_team=team)
     m = st.columns(4)
     m[0].metric("Win rate", f"{s['win_rate']:.0f}%", f"{s['wins']}-{s['games'] - s['wins']}", border=True, delta_color="off")
     m[1].metric("As blue", "-" if pd.isna(s["blue_win_rate"]) else f"{s['blue_win_rate']:.0f}%", f"{s['blue_games']} games", border=True, delta_color="off")
@@ -1548,6 +1556,241 @@ def data_page():
                                         "Live": bool(v.get("live"))} for k, v in REG.items()]), hide_index=True, width="stretch")
 
 
+# ---------- Match Prep, Team Page, Patch & Tier List ----------
+def _go(page_key, **state):
+    """Open another page with some of its widgets preset (e.g. the team chosen)."""
+    for k, v in state.items():
+        st.session_state[k] = v
+    st.switch_page(P[page_key])
+
+
+def _render_sections(items, where=st):
+    """Show briefing items (see core.prep_sections) on the page."""
+    for kind, x in items:
+        if kind in ("h2", "h3"):
+            where.markdown(("## " if kind == "h2" else "### ") + x)
+        elif kind == "p":
+            where.markdown(x)
+        elif kind == "ul":
+            where.markdown("\n".join(f"- {i}" for i in x))
+        elif kind == "table" and len(x.columns):
+            where.dataframe(x, hide_index=True, width="stretch")
+
+
+def _safe_name(*parts):
+    return "-".join(re.sub(r"[^A-Za-z0-9]+", "-", p).strip("-") for p in parts)
+
+
+def prep_page():
+    st.title("Match Prep")
+    st.caption("One page to prepare for a match: model odds before the draft, head-to-head, how each team drafts and what to ban against them. Download it as a briefing.")
+    teams = sorted(set(df.blue) | set(df.red))
+    c1, c2, c3 = st.columns(3)
+    a = c1.selectbox("Team A", teams, index=None, placeholder="Choose a team", key="mp_a")
+    b = c2.selectbox("Team B", [t for t in teams if t != a], index=None, placeholder="Choose the opponent", key="mp_b")
+    win = c3.segmented_control("Games per team", ["Last 20", "Last 50", "All"], default="Last 50", key="mp_win",
+                               help="Newest games of each team within your sidebar filters. A shorter window follows current form and meta.") or "Last 50"
+    if not (a and b):
+        st.info("Choose the two teams to build the briefing.")
+        return
+    last = None if win == "All" else int(win.split()[1])
+    prep = core.match_prep(df, a, b, last)
+    if prep is None:
+        st.info("One of the teams has no games in the selected data.")
+        return
+    odds, res = None, None
+    try:
+        res = _trained()
+        odds = dm.prep_odds(res["f"], res["model"], a, b, res["side_logit"])
+    except Exception as e:  # no model (too little data): the briefing works without odds
+        st.caption(f"Model odds are not available: {e}")
+    window = {"Last 20": "last 20 games of each team", "Last 50": "last 50 games of each team", "All": "all games of each team"}[win]
+    sections = core.prep_sections(prep, odds, window, pd.Timestamp.now())
+    name = _safe_name("match-prep", a, "vs", b)
+    d1, d2, d3 = st.columns([2, 2, 3], vertical_alignment="center")
+    d1.download_button("⬇️ Briefing (Markdown)", core.render_md(sections), file_name=name + ".md", mime="text/markdown", width="stretch")
+    d2.download_button("⬇️ Briefing (web page)", core.render_html(sections, f"Match prep: {a} vs {b}"), file_name=name + ".html", mime="text/html", width="stretch",
+                       help="Open the file in a browser and print it to PDF.")
+    d3.caption(f"{prep['a']['games']} games of {a}, {prep['b']['games']} of {b} · from your sidebar filters")
+    if odds:
+        st.subheader("Odds before the draft")
+        m = st.columns(4)
+        m[0].metric(f"{a} wins a game", f"{odds['p_a'] * 100:.0f}%", border=True)
+        for col, n in zip(m[1:], odds["series"]):
+            col.metric(f"{a} wins a BO{n}", f"{odds['series'][n] * 100:.0f}%", border=True)
+        st.caption(f"From team strength alone (ratings: {a} {odds['rating_a']:.0f}, {b} {odds['rating_b']:.0f}; 1500 = average), side-neutral. "
+                   f"Raw model including the blue-side advantage: {a} {odds['p_a_blue'] * 100:.0f}% on blue, {odds['p_a_red'] * 100:.0f}% on red."
+                   + (f" {', '.join(odds['unknown'])} is not in the training data and counts as an average team." if odds["unknown"] else ""))
+    blocks, cur = [], None
+    for item in sections[2:]:  # (the title and the prepared-on line are in the header and the download)
+        if item[0] == "h2":
+            cur = [item]
+            blocks.append(cur)
+        elif cur is not None:
+            cur.append(item)
+    by = {b_[0][1]: b_ for b_ in blocks}
+    if "Head-to-head" in by:
+        _render_sections(by["Head-to-head"])
+    cl, cr = st.columns(2)
+    for col, t in zip((cl, cr), (a, b)):
+        with col.container(border=True):
+            _render_sections(by[t], st)
+            if st.button(f"Open the scouting report for {t}", key=f"mp_sc_{t}"):
+                _go("scout", sc_team=t, sc_opp=None)
+    key = next((k for k in by if k.startswith("Heroes both teams")), None)
+    if key:
+        _render_sections(by[key])
+    if "How to read this" in by:
+        with st.expander("How to read this"):
+            _render_sections(by["How to read this"][1:])
+
+
+@st.cache_data(show_spinner="Building the team ratings…", max_entries=2)
+def _rating_hist(fp, k, ramp):
+    """Every team's rating after each game, from all saved tournaments (cached per data version)."""
+    d = core.cached_games("data")
+    return dm.rating_history(d.sort_values("date", kind="stable"), k, ramp) if len(d) else pd.DataFrame(columns=["date", "team", "rating", "games"])
+
+
+def team_page():
+    st.title("Team Page")
+    teams = sorted(set(df.blue) | set(df.red))
+    c1, c2 = st.columns([3, 2])
+    team = c1.selectbox("Team", teams, index=None, placeholder="Choose a team", key="tp_team")
+    win = c2.segmented_control("Games to use", ["Last 20", "Last 50", "All"], default="All", key="tp_win",
+                               help="Newest games of the team within your sidebar filters, for the record, heroes and lineup. The rating chart always uses all saved tournaments.") or "All"
+    if not team:
+        st.info("Choose a team to see its rating over time, form, blue and red record, results, heroes and lineup.")
+        return
+    last = None if win == "All" else int(win.split()[1])
+    s = core.scout(df, team, last, league=df)
+    if s is None:
+        st.info("This team has no games in the selected data.")
+        return
+    try:
+        res = _trained()
+        k, ramp = res["elo_k"], res["elo_ramp"]
+    except Exception:
+        k, ramp = dm.ELO_DEFAULT
+    fp = hero_sync.data_fingerprint("data")
+    rh = _rating_hist(fp, k, ramp) if fp else dm.rating_history(df.sort_values("date", kind="stable"), k, ramp)  # no saved data: the selected games (not cached)
+    mine = rh[rh.team == team]
+    last_r = rh.groupby("team").agg(r=("rating", "last"), n=("games", "max"))
+    rated = last_r[last_r.n >= 10].r.rank(ascending=False)
+    m = st.columns(5)
+    m[0].metric("Win rate", f"{s['win_rate']:.0f}%", f"{s['wins']}-{s['games'] - s['wins']}", border=True, delta_color="off")
+    m[1].metric("As blue", "-" if pd.isna(s["blue_win_rate"]) else f"{s['blue_win_rate']:.0f}%", f"{s['blue_games']} games", border=True, delta_color="off")
+    m[2].metric("As red", "-" if pd.isna(s["red_win_rate"]) else f"{s['red_win_rate']:.0f}%", f"{s['red_games']} games", border=True, delta_color="off")
+    m[3].metric("Last 10", s["form"].replace("W", "🟩").replace("L", "🟥"), border=True)
+    if len(mine):
+        m[4].metric("Rating", f"{mine.rating.iloc[-1]:.0f}", f"#{int(rated[team])} of {len(rated)}" if team in rated.index else "fewer than 10 games", border=True, delta_color="off")
+    st.caption(f"{s['games']} games ({s['date_min']:%d %b %Y} – {s['date_max']:%d %b %Y}) from your sidebar filters.")
+    if len(mine):
+        st.markdown("**Rating over time**")
+        ch = alt.Chart(mine).mark_line(color="#6C8CFF", interpolate="step-after").encode(
+            x=alt.X("date:T", title=None), y=alt.Y("rating:Q", title="Rating", scale=alt.Scale(zero=False)), tooltip=[alt.Tooltip("date:T", format="%d %b %Y"), alt.Tooltip("rating:Q", format=".0f"), "games"])
+        rule = alt.Chart(pd.DataFrame({"y": [1500]})).mark_rule(strokeDash=[4, 4], color="#888").encode(y="y:Q")
+        st.altair_chart((rule + ch).properties(height=240), width="stretch")
+        st.caption(f"Elo-style rating from results (a win against a stronger team moves it more; K={k}, a team counts fully after {ramp} games; dashed line = average team). "
+                   "It is the same rating the Drafting Assistant uses, but ratings of teams from different leagues are only comparable where those teams have met.")
+    h = core.team_history(df, team)
+    if last:
+        h = h.tail(last)
+    t_res, t_heroes, t_lineup = st.tabs(["Results", "Heroes", "Lineup"])
+    with t_res:
+        l, r = st.columns([2, 3])
+        l.markdown("**By tournament**")
+        l.dataframe(core.team_by_tournament(h)[["Tournament", "Games", "Wins", "Win %"]], hide_index=True, width="stretch", column_config={"Win %": pct("Win %")})
+        r.markdown("**Latest games**")
+        r.dataframe(h.tail(15).iloc[::-1].assign(Date=lambda x: x.Date.dt.strftime("%d %b %Y"))[["Date", "Tournament", "Side", "Opponent", "Result"]], hide_index=True, width="stretch")
+    with t_heroes:
+        _scout_tables(s, st)
+        st.caption("More (bans, what to ban against them, matchups) in the Scouting Report.")
+    with t_lineup:
+        allg = core.cached_games("data") if hero_sync.data_fingerprint("data") else df
+        tl = core.team_lineups(allg, team)
+        if tl is None or not tl["listed"]:
+            st.info("Liquipedia lists no lineup for this team's games in the saved data. Lineups are often missing; the data never says who played which hero or role.")
+        else:
+            st.markdown(f"**Latest listed lineup** ({tl['latest_date']:%d %b %Y}): " + ", ".join(tl["latest"]))
+            st.caption(f"A lineup is listed for {tl['listed']:,} of {tl['games']:,} games ({tl['coverage']:.0f}%). Names only: roles are not recorded.")
+            a1, a2 = st.columns(2)
+            a1.markdown("**Players in the recent listed games**")
+            a1.dataframe(tl["players"].head(10).assign(**{"Last seen": lambda x: x["Last seen"].dt.strftime("%d %b %Y")}), hide_index=True, width="stretch")
+            a2.markdown("**Lineups used**")
+            a2.dataframe(tl["lineups"].head(8).assign(From=lambda x: x.From.dt.strftime("%d %b %Y"), To=lambda x: x.To.dt.strftime("%d %b %Y")), hide_index=True, width="stretch")
+    st.markdown("**Go to**")
+    g = st.columns(4)
+    if g[0].button("Scouting report", width="stretch", key="tp_go_sc"):
+        _go("scout", sc_team=team, sc_opp=None)
+    if g[1].button("Match prep…", width="stretch", key="tp_go_mp", help="Opens Match Prep with this team as Team A; choose the opponent there."):
+        _go("prep", mp_a=team, mp_b=None)
+    if g[2].button("Replay its games", width="stretch", key="tp_go_rp"):
+        _go("replay", rp_team=team)
+    if g[3].button("Draft with this team", width="stretch", key="tp_go_dr", help="Opens the Drafting Assistant with this team as blue."):
+        _go("draft", blue_team=team)
+
+
+def patch_page():
+    st.title("Patch & Tier List")
+    pt = core.patch_table(df)
+    if pt.empty:
+        st.info("The selected games carry no patch information (uploaded CSV files usually do not).")
+        return
+    st.caption("A patch is the period between two game updates; heroes get buffed and nerfed, so the meta changes at patch boundaries. "
+               "Uses the games selected in the sidebar: set the time range to 'All data' to see whole patches.")
+    pts = list(pt.Patch)
+    c1, c2, c3 = st.columns(3)
+    cur = c1.selectbox("Patch", pts[::-1], key="pt_cur")
+    older = pts[:pts.index(cur)][::-1]
+    prev = c2.selectbox("Compare with", ["No comparison"] + older, index=1 if older else 0, key="pt_prev")
+    prev = None if prev == "No comparison" else prev
+    mn = c3.slider("Minimum picks to rate a hero", 1, 30, 8, key="pt_min", help="Heroes picked less often are not given a tier and are left out of the changes: their numbers are mostly noise.")
+    st.dataframe(pt, hide_index=True, width="stretch", column_config={
+        "From": st.column_config.DateColumn("From", format="DD MMM YYYY"), "To": st.column_config.DateColumn("To", format="DD MMM YYYY"),
+        "Blue win %": st.column_config.NumberColumn("Blue win %", format="%.1f%%"), "Avg game (min)": st.column_config.NumberColumn("Avg game (min)", format="%.1f")})
+    cmp = core.patch_compare(df, cur, prev, mn)
+    live = cmp[~cmp.get("Gone", pd.Series(False, index=cmp.index)).fillna(False).astype(bool)] if "Gone" in cmp else cmp
+    st.subheader(f"Tier list · patch {cur}")
+    n_games = int(live["Games in patch"].iloc[0]) if len(live) else 0
+    st.caption(f"{n_games:,} games. A hero's tier combines how often it is picked or banned (presence) and its win rate (pulled toward 50% for small samples): "
+               "top 10% = S, next 20% = A, next 30% = B, next 25% = C, the rest = D, among heroes with enough picks. It summarises these two numbers; it is not a verdict on how strong a hero is.")
+    cols = st.columns(5)
+    for col, tier in zip(cols, ["S", "A", "B", "C", "D"]):
+        x = live[live.Tier == tier].sort_values("Presence %", ascending=False)
+        with col.container(border=True):
+            st.markdown(f"**{tier}** · {len(x)}")
+            st.markdown("  \n".join(f"{r.Hero} · {r['Presence %']:.0f}% · {r['Win %']:.0f}%" for _, r in x.iterrows()) or "-")
+    st.caption("Each line: hero · presence · win rate.  Unrated (fewer picks than the minimum): " + (", ".join(live[live.Tier == "-"].sort_values("Picks", ascending=False).Hero.head(25)) or "none") + ".")
+    if prev:
+        st.subheader(f"What changed from {prev} to {cur}")
+        ok = live[(live.Picks >= mn) | (live["Prev picks"].fillna(0) >= mn)]
+        cfg = {"Presence %": st.column_config.NumberColumn("Presence %", format="%.0f%%"), "Prev presence %": st.column_config.NumberColumn("Before", format="%.0f%%"),
+               "Presence Δ": st.column_config.NumberColumn("Change (pts)", format="%+.0f"), "Win %": pct("Win %"), "Prev win %": st.column_config.NumberColumn("Win before", format="%.0f%%"),
+               "Win Δ": st.column_config.NumberColumn("Win change (pts)", format="%+.1f")}
+        l, r = st.columns(2)
+        l.markdown("**More present**")
+        l.dataframe(ok.sort_values("Presence Δ", ascending=False).head(8)[["Hero", "Prev presence %", "Presence %", "Presence Δ", "Tier"]], hide_index=True, width="stretch", column_config=cfg)
+        r.markdown("**Less present**")
+        r.dataframe(ok.sort_values("Presence Δ").head(8)[["Hero", "Prev presence %", "Presence %", "Presence Δ", "Tier"]], hide_index=True, width="stretch", column_config=cfg)
+        wins = live[(live["Clear change?"] == "yes") & (live.Picks >= mn)].assign(_a=lambda x: x["Win Δ"].abs()).sort_values("_a", ascending=False)
+        st.markdown("**Win rate changes that look real** (the difference is larger than chance would explain; with few games almost nothing qualifies)")
+        if len(wins):
+            st.dataframe(wins.head(10)[["Hero", "Prev picks", "Picks", "Prev win %", "Win %", "Win Δ"]], hide_index=True, width="stretch", column_config=cfg)
+        else:
+            st.caption("No hero has a clearly different win rate between these two patches at this minimum number of picks.")
+        n1, n2 = st.columns(2)
+        new = live[live.New.fillna(False).astype(bool)].sort_values("Presence %", ascending=False)
+        gone = cmp[cmp["Gone"].fillna(False).astype(bool)].sort_values("Presence %", ascending=False) if "Gone" in cmp else cmp.head(0)
+        n1.markdown("**New in this patch** (not seen in the other)")
+        n1.dataframe(new.head(8)[["Hero", "Picks", "Presence %", "Win %"]], hide_index=True, width="stretch", column_config=cfg)
+        n2.markdown("**Gone from this patch** (seen only in the other)")
+        n2.dataframe(gone.head(8)[["Hero", "Picks", "Presence %", "Win %"]].rename(columns={"Picks": "Picks before", "Presence %": "Presence before", "Win %": "Win before"}), hide_index=True, width="stretch")
+    with st.expander("All heroes"):
+        show = live.drop(columns=[c for c in ("Gone", "Games in patch", "Wins") if c in live.columns]).sort_values("Presence %", ascending=False)
+        st.dataframe(show, hide_index=True, width="stretch")
+
+
 P = {"overview": st.Page(overview, title="Overview", icon="📈", default=True),
      "hero": st.Page(hero_table, title="Hero Statistics", icon="📊"),
      "detail": st.Page(hero_detail, title="Hero Detail", icon="🔎"),
@@ -1557,11 +1800,15 @@ P = {"overview": st.Page(overview, title="Overview", icon="📈", default=True),
      "draft": st.Page(draft, title="Drafting Assistant", icon="🎯"),
      "replay": st.Page(replay, title="Draft Replay", icon="⏪"),
      "scout": st.Page(scout_page, title="Scouting Report", icon="🕵️"),
-     "data": st.Page(data_page, title="Data", icon="🗂️")}
+     "data": st.Page(data_page, title="Data", icon="🗂️"),
+     "team": st.Page(team_page, title="Team Page", icon="🏟️"),
+     "prep": st.Page(prep_page, title="Match Prep", icon="📋"),
+     "patch": st.Page(patch_page, title="Patch & Tier List", icon="🧬")}
 PAGES.update(P)
 pg = st.navigation({"Summary": [P["overview"]],
-                    "Analysis": [P[k] for k in ("hero", "detail", "h2h", "synergy", "scout", "playoff")],
-                    "AI": [P["draft"], P["replay"]],
+                    "Teams": [P[k] for k in ("team", "prep", "scout", "h2h", "playoff")],
+                    "Heroes": [P[k] for k in ("hero", "detail", "synergy", "patch")],
+                    "Draft": [P["draft"], P["replay"]],
                     "Settings": [P["data"]]}) if len(df) else st.navigation([P["data"]])
 with _data_link:
     st.page_link(P["data"], label="Manage data", icon="🗂️")
