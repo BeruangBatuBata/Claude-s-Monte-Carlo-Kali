@@ -708,6 +708,10 @@ def _reliability(res):
         gain = e["logloss"]
         head += (f" Edge over that baseline: **{e['logloss']:+.4f}** log loss (95% range {e['logloss_lo']:+.4f} to {e['logloss_hi']:+.4f}) "
                  f"and **{e['acc'] * 100:+.1f}** points of accuracy (95% range {e['acc_lo'] * 100:+.1f} to {e['acc_hi'] * 100:+.1f}).")
+    cl = res.get("close")
+    if cl and cl["games"] >= 30 and cl["acc"] == cl["acc"]:
+        head += (f" In **close games** (the model saw 40% to 60%: {cl['games']:,} of {res['n_test']:,}) it was right **{cl['acc']:.1%}** of the time vs {cl['base_acc']:.1%} for the baseline"
+                 + (f" (gain {cl['gain'] * 100:+.1f} points, 95% range {cl['gain_lo'] * 100:+.1f} to {cl['gain_hi'] * 100:+.1f})." if cl["gain"] == cl["gain"] else "."))
     if gain <= 0.002 or (e and e["logloss_hi"] <= 0):
         st.warning(head + " The model is **no better than that baseline**, so treat the probabilities as a rough guide, not a prediction.")
     elif e and e["logloss_lo"] <= 0:
@@ -1601,7 +1605,7 @@ def prep_page():
     odds, res = None, None
     try:
         res = _trained()
-        odds = dm.prep_odds(res["f"], res["model"], a, b, res["side_logit"], blue_rate=res["blue_rate"])
+        odds = dm.prep_odds(res["f"], res["model"], a, b, res["side_logit"], blue_rate=res["blue_rate"], played=res.get("games_played"))
     except Exception as e:  # no model (too little data): the briefing works without odds
         st.caption(f"Model odds are not available: {e}")
     window = {"Last 20": "last 20 games of each team", "Last 50": "last 50 games of each team", "All": "all games of each team"}[win]

@@ -487,7 +487,7 @@ def scout_notes(s, min_games=15):
                       f", yet opponents ban it in only {x['Banned against them %']:.0f}% of games." if x["Banned against them %"] < 15 else
                       f"; opponents already ban it in {x['Banned against them %']:.0f}% of games."))
     pool = s["pool"]
-    nar = pool[(pool["Top-3 share %"] >= 90) & (pool["Heroes used"] <= 4)]
+    nar = pool[(pool["Top-3 share %"] >= 90) & (pool["Heroes used"] <= 4)] if s["games"] >= 10 else pool.head(0)  # with 3-4 games any team looks "narrow"
     if len(nar):
         x = nar.iloc[0]
         out.append(f"Narrow {x.Role} pool: three heroes cover {x['Top-3 share %']:.0f}% of their games there (most played: {x['Most played']}).")
@@ -624,11 +624,14 @@ def prep_sections(prep, odds=None, window="all games", when=None):
          ("p", f"Prepared {when or pd.Timestamp.now():%d %b %Y} · games used: {a} {sa['games']}, {b} {sb['games']} (at most the {window}) · from the games selected in the app.")]
     few = [f"{s['team']} ({s['games']})" for s in (sa, sb) if s["games"] < 20]
     if few:
-        S.append(("p", "⚠️ Few games for " + " and ".join(few) + ": the habits and odds below are rough. Select more tournaments to give the briefing more to work with."))
+        S.append(("p", "⚠️ Few games for " + " and ".join(few) + " in the selected data: the habits below (heroes, bans) are rough. Select more tournaments to give them more to work with."))
     if odds:
         S.append(("h2", "Model odds before the draft"))
         S.append(("p", f"Team strength only (heroes unknown): **{a}** {odds['p_a'] * 100:.0f}% to win a game, **{b}** {100 - odds['p_a'] * 100:.0f}%. "
-                       f"Team ratings (1500 = average): {a} {odds['rating_a']:.0f}, {b} {odds['rating_b']:.0f}."
+                       f"Team ratings (1500 = average): {a} {odds['rating_a']:.0f}, {b} {odds['rating_b']:.0f}"
+                       + (f", built from {odds['games_a']} and {odds['games_b']} rated games in all saved tournaments" if "games_a" in odds else "") + "."
+                       + (f" ⚠️ Few rated games for {' and '.join(t for t, g in ((a, odds['games_a']), (b, odds['games_b'])) if g < 20)}: that rating is uncertain."
+                          if "games_a" in odds and min(odds["games_a"], odds["games_b"]) < 20 else "")
                        + (f" Raw model (including the blue-side advantage): {a} {odds['p_a_blue'] * 100:.0f}% on blue, {odds['p_a_red'] * 100:.0f}% on red." if "p_a_blue" in odds else "")
                        + (f" The model puts equal teams at {odds['side_level'] * 100:.0f}% on blue, while blue won {odds['blue_rate'] * 100:.0f}% of all games in its data; "
                           "that can be real (the team on blue is often the weaker one) or an over-estimate, so treat the side split as a rough guide."

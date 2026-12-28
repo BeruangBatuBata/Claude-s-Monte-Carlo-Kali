@@ -556,6 +556,12 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150, min_
     edge = dict(zip(("logloss", "logloss_lo", "logloss_hi"), _cluster_ci(dll, days)))
     edge.update(dict(zip(("acc", "acc_lo", "acc_hi"), _cluster_ci(dacc, days))))
     edge["days"] = int(days.max() + 1)
+    close = np.abs(pt - .5) < .10  # games the model itself saw as close (40-60%): lopsided games are easy and inflate the overall accuracy
+    cl = {"games": int(close.sum()), "share": float(close.mean()), "acc": float("nan"), "base_acc": float("nan"), "gain": float("nan"), "gain_lo": float("nan"), "gain_hi": float("nan")}
+    if close.sum() >= 30:
+        cl.update(acc=float(((pt[close] >= .5) == yt[close]).mean()), base_acc=float(((base_p >= .5) == yt[close]).mean()))
+        if close.sum() >= 100:
+            cl.update(zip(("gain", "gain_lo", "gain_hi"), _cluster_ci(dacc[close], pd.factorize(days[close])[0])))
     sl = []
     for q in range(4):
         a, b = q * len(yt) // 4, (q + 1) * len(yt) // 4
@@ -586,7 +592,7 @@ def fit(df, half_life="auto", test_frac=0.2, valid_frac=0.2, min_games=150, min_
     return {"model_oos": Shifted(m_best, s_win) if use_shift else m_best, "side_shift": s_win if use_shift else 0.0, "side_corrected": bool(use_shift),
             "side_logit": side_logit(f, model), "blue_rate": float(y.mean()), "blue_rate_test": float(y[cut_t:].mean()), "hero_stats": hs.drop(columns="Wins"),
             "f": f, "model": model, "name": best, "metrics": metrics, "calibration": cal, "auto": half_life == "auto", "C": Cs.get(best),
-            "tried": pd.DataFrame(tried, columns=["Setting", "Valid log loss"]), "team_mode": f.mode, "pairs": f.pairs_on, "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "elo_k": kr_b[0], "elo_ramp": kr_b[1], "patch_weight": rho_b, "form_half_life": form_hl, "form_pre": form_pre, "edge": edge,
+            "tried": pd.DataFrame(tried, columns=["Setting", "Valid log loss"]), "team_mode": f.mode, "pairs": f.pairs_on, "trained_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"), "elo_k": kr_b[0], "elo_ramp": kr_b[1], "patch_weight": rho_b, "form_half_life": form_hl, "form_pre": form_pre, "edge": edge, "close": cl,
             "slices": pd.DataFrame(sl), "tier_counts": d["tier"].value_counts().sort_index().to_dict() if "tier" in d.columns else {},
             "patch_counts": d["patch"].value_counts().to_dict() if "patch" in d.columns else {},
             "ratings": ratings, "games_played": played, "syn": syn, "ctr": ctr, "team_pool": pool, "elo_pre": elo_pre,
@@ -768,13 +774,15 @@ def series_win(p, n):
     return float(sum(v for sc, v in series_probs(p, n).items() if int(sc.split("-")[0]) > int(sc.split("-")[1])))
 
 
-def prep_odds(f, model, a, b, s0=0.0, formats=(1, 3, 5), blue_rate=None):
+def prep_odds(f, model, a, b, s0=0.0, formats=(1, 3, 5), blue_rate=None, played=None):
     """Odds for team a against team b from team strength alone (no heroes known yet). p_a is side-neutral when s0 removes the blue-side level;
     p_a_blue / p_a_red are the raw model numbers for a on each colour. A team the model never saw counts as an average team (listed in 'unknown')."""
     mk = lambda x, y: {"blue": {"picks": {}, "bans": [], "team": x}, "red": {"picks": {}, "bans": [], "team": y}}
     raw_ab, raw_ba = p_blue(f, model, mk(a, b)), p_blue(f, model, mk(b, a))
     p_a = float(neutralize(raw_ab, s0))
     ctx = {"side_level": float(_sig(s0)), "blue_rate": float(blue_rate)} if blue_rate is not None and s0 else {}
+    if played is not None:  # how many games each rating rests on (fit()['games_played'])
+        ctx.update(games_a=int(played.get(a, 0)), games_b=int(played.get(b, 0)))
     return {**ctx, "p_a": p_a, "p_a_blue": float(raw_ab), "p_a_red": float(1 - raw_ba), "series": {n: series_win(p_a, n) for n in formats},
             "rating_a": float(f.ratings.get(a, 1500.0)), "rating_b": float(f.ratings.get(b, 1500.0)),
             "unknown": [t for t in (a, b) if t not in f.teams and t not in f.ratings]}
